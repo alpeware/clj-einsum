@@ -215,21 +215,23 @@
                                                       :x-shape (:shape x-buf)
                                                       :pos pos-val})
                         [{:id :logits :pos pos-val} {:id :k-out} {:id :v-out}]))]
-        ;; 1. Precompiled session (chunk-size=64, prompt=22 tokens):
-        ;;    Must NOT clamp target-chunk-sz to 22 or dispatch :exec-64 on [1 22];
-        ;;    must route all 22 tokens via :delta-chunk-executables (:exec-16 at pos 0 and suffix pos 6).
+        ;; 1. Precompiled session (compiled-chunk-size=64, opts :chunk-size=128, prompt=22 tokens):
+        ;;    Exercises provenance precedence (:compiled-chunk-size 64 overrides :chunk-size 128 in opts)
+        ;;    and verifies target-chunk-sz=64 is preserved on a sub-64 prompt without dispatching :exec-64 on [1 22].
         (let [precompiled-session {:ctx ctx
                                    :config cfg
-                                   :opts {:chunk-size 64 :quiet true}
+                                   :opts {:chunk-size 128 :quiet true}
                                    :session-arena (arena/create-arena ctx)
                                    :device-weights [{:id :w0}]
                                    :executable exec-1
                                    :chunked-prefill-executable exec-64
+                                   :compiled-chunk-size 64
                                    :delta-chunk-executables delta-execs}
               resolved (rt/resolve-active-session precompiled-session (:opts precompiled-session) short-prompt 128)
               active-sess (:active-session resolved)
               prefill-res (rt/prefill-cached-kv-session! active-sess exec-1 [{:id :w0}] short-prompt 128)]
           (is (= exec-64 (:chunked-prefill-executable active-sess)))
+          (is (= 64 (:compiled-chunk-size active-sess)))
           (is (nil? (:tail-prefill-executable active-sess)))
           (is (empty? @compile-calls))
           (is (= [{:exec-id :exec-16 :x-shape [1 16] :pos 0}
@@ -237,8 +239,24 @@
                  @dispatched-calls))
           (is (= {:id :logits :pos 6} (:last-logits prefill-res))))
 
-        ;; 2. Bespoke session (no precompiled :chunked-prefill-executable, chunk-size=64, prompt=22 tokens):
-        ;;    Must clamp target-chunk-sz to (min 22 64) = 22 and compile/dispatch a 22-token chunk executable.
+        ;; 2. Direct prefill on a session carrying only :chunked-prefill-executable (no :compiled-chunk-size
+        ;;    and no :delta-chunk-executables, prompt=4 tokens, chunk-size=64):
+        ;;    Must preserve target-chunk-sz=64 (num-full-chunks=0) and NOT dispatch :exec-64 on [1 4].
+        (reset! compile-calls [])
+        (reset! dispatched-calls [])
+        (let [direct-fallback-session {:ctx ctx
+                                       :config cfg
+                                       :opts {:chunk-size 64 :quiet true}
+                                       :session-arena (arena/create-arena ctx)
+                                       :device-weights [{:id :w0}]
+                                       :executable exec-1
+                                       :chunked-prefill-executable exec-64}
+              _ (rt/prefill-cached-kv-session! direct-fallback-session exec-1 [{:id :w0}] [10 20 30 40] 128)]
+          (is (not-any? #(= :exec-64 (:exec-id %)) @dispatched-calls)))
+
+        ;; 3. Bespoke session (no precompiled :chunked-prefill-executable, chunk-size=64, prompt=22 tokens):
+        ;;    Must clamp target-chunk-sz to (min 22 64) = 22, record :compiled-chunk-size 22 (overriding
+        ;;    opts :chunk-size 64 inside prefill-cached-kv-session!), and compile/dispatch :bespoke-22 once.
         (reset! compile-calls [])
         (reset! dispatched-calls [])
         (let [bespoke-session {:ctx ctx
@@ -252,6 +270,7 @@
               prefill-res (rt/prefill-cached-kv-session! active-sess exec-1 [{:id :w0}] short-prompt 128)]
           (is (= [{:max-seq-len 128 :chunk-size 22}] @compile-calls))
           (is (= {:id :bespoke-22} (:chunked-prefill-executable active-sess)))
+          (is (= 22 (:compiled-chunk-size active-sess)))
           (is (nil? (:tail-prefill-executable active-sess)))
           (is (= [{:exec-id :bespoke-22 :x-shape [1 22] :pos 0}]
                  @dispatched-calls))

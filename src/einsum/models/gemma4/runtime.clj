@@ -521,7 +521,8 @@
          x-arr (int-array 1)
          pos-arr (int-array 1)
          configured-chunk-sz (long (or (:compiled-chunk-size session) (:chunk-size opts) (:chunk-size config) 512))
-         target-chunk-sz (if (or (:compiled-chunk-size session)
+         target-chunk-sz (if (or (:chunked-prefill-executable session)
+                                 (:compiled-chunk-size session)
                                  (seq (:delta-chunk-executables session)))
                            configured-chunk-sz
                            (min prompt-count configured-chunk-sz))
@@ -1042,12 +1043,15 @@
                                           [csz (kernels/compile-gemma4-chunked-prefill-executable session max-seq-len csz)])
                                         delta-chunk-sizes)))
          primary-chunk-sz (first delta-chunk-sizes)
+         fallback-chunk-sz (when (and (nil? primary-chunk-sz) (not uop?) (>= max-seq-len 256))
+                             (min max-seq-len 128))
+         compiled-chunk-sz (or primary-chunk-sz fallback-chunk-sz)
          chunked-prefill-exec (or (when primary-chunk-sz (get delta-chunk-execs primary-chunk-sz))
-                                  (when (and (not uop?) (>= max-seq-len 256))
-                                    (kernels/compile-gemma4-chunked-prefill-executable session max-seq-len (min max-seq-len 128))))
+                                  (when fallback-chunk-sz
+                                    (kernels/compile-gemma4-chunked-prefill-executable session max-seq-len fallback-chunk-sz)))
          opts (cond-> opts
-                (and primary-chunk-sz (nil? (:chunk-size opts)))
-                (assoc :chunk-size primary-chunk-sz))
+                (and compiled-chunk-sz (nil? (:chunk-size opts)))
+                (assoc :chunk-size compiled-chunk-sz))
          session (assoc session :opts opts)
          _ (when-not (:quiet opts) (println "Pinning Gemma 4 weights in UOp VRAM..."))
          device-weights (weights/allocate-device-weights session)]
@@ -1058,7 +1062,7 @@
             :exec exec
             :prefill-executable prefill-exec
             :chunked-prefill-executable chunked-prefill-exec
-            :compiled-chunk-size primary-chunk-sz
+            :compiled-chunk-size compiled-chunk-sz
             :step-executable step-exec
             :delta-chunk-executables delta-chunk-execs
             :kv-state (atom nil)
