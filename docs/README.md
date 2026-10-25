@@ -15,6 +15,7 @@ Core compiler pipeline, memory boundaries, and deliberation loops:
 - ⚡ **[UOp Compiler Architecture Guide](architecture/uop_compiler.md)**: End-to-end pipeline (AST $\to$ lower $\to$ rewrite $\to$ schedule $\to$ rangeify $\to$ opt $\to$ render $\to$ Panama runtime), hash-consed IR, realization boundaries, RDNA3 Wave32 BF16 WMMA tensor core optimizations, and zero-allocation runtime.
 - 💾 **[Memory Layout, VRAM & LDS Limits](architecture/memory_and_vram.md)**: Mechanical sympathy, host vs. device placement, UOp VRAM arena management (`einsum.runtime.arena`), ping-pong step buffers, >4 GiB pinned host registration (`hipHostRegister`), and RDNA3 64 KB LDS budgets.
 - 🔁 **[Tensor-Native Agent Deliberation Loop](architecture/agent_loop.md)**: Three-tier deliberation (reflex contractions, deliberation, discrete synthesis) and verified schema commits.
+- 🕸️ **[Declarative Graph Agents & Fractal Autoregressive Decoding](architecture/declarative_agent_graph.md)**: Event-sourced Hiccup Mealy/Verify graphs (`einsum.graph.*`, `einsum.agent.*`), fail-closed capability binding, SHA-256 hash-chained event logs, pure-EDN CAS externalization, and zero-capability deterministic CPU replay.
 - 🔬 **[Ali Ghodsi's 4 RSI Gates on Consumer Silicon](architecture/rsi_gates.md)**: Formal apparatus for measuring Resource Efficiency, Time Efficiency, Capability Improvement, and Closed-Loop Repeatability on consumer hardware.
 
 ---

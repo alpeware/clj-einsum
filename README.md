@@ -55,7 +55,7 @@ Runs the entire Gemma 4 model family on a single consumer AMD Radeon RX 7900 XTX
 
 ### Run Test Suites
 ```bash
-# 1. Fast test suite (332 unit & generative tests including post-XLA golden oracle)
+# 1. Fast test suite (363 unit & generative tests including post-XLA golden oracle)
 ./tools/gemma4.sh -M:test fast
 
 # 2. Declarative Tensor Logic & Relational Memory test suite (271 tests)
@@ -131,20 +131,45 @@ All metrics measured on consumer silicon (**AMD Radeon RX 7900 XTX 24 GB**, **AM
 
 ---
 
-## 4. Current Frontier: Declarative Agent Loop & Long-Context Compression
+## 4. Declarative Graph Agents & Long-Context Frontier
 
 The research roadmap is structured by the 4 RSI gates on consumer hardware (`PROCESS.md` §3):
 
-1. **Declarative In-Tensor Agent Memory (`einsum.logic.agent.*`, `einsum.logic.memory.*`)**:
+1. **Declarative Graph Agents & Fractal Autoregressive Decoding (`einsum.graph.*`, `einsum.agent.*` — see [`docs/architecture/declarative_agent_graph.md`](docs/architecture/declarative_agent_graph.md))**:
+   - Multi-turn coding agents (`coding-agent-graph`) and token-by-token autoregressive decoding (`autoregressive-decoder-graph`) are homoiconic Hiccup dataflow graphs (`[:agent ...]`, `[:mealy ...]`, `[:verify ...]`, `[:conn ...]`) bound fail-closed to hardware capabilities (`[:device ...]`, `[:cap ...]`).
+   - Every transition is recorded in a SHA-256 hash-chained `:event-log` with primitive tensor arrays externalized into Content-Addressed Storage (`einsum.graph.cas`), enabling **zero-capability, zero-blob deterministic CPU replay** across processes:
+
+   ```clojure
+   (require '[clojure.edn :as edn]
+            '[einsum.agent.graph :as agent-graph]
+            '[einsum.graph.binder :as binder]
+            '[einsum.graph.runtime :as graph-rt])
+
+   ;; 1. Declare & bind the coding agent graph to a workstation device
+   (def agent-ast (agent-graph/coding-agent-graph {:max-turns 3}))
+   (def dev-ast   (agent-graph/default-agent-device {:session vram-session :decode :graph}))
+   (def bound     (binder/bind-agent agent-ast dev-ast))
+
+   ;; 2. Execute multi-turn agent loop (recording SHA-256 hash-chained outer & token-level event logs)
+   (def executed  (-> bound
+                      (graph-rt/enqueue-input :prompt-in "Use clojure_eval to compute (* 17 23)")
+                      (graph-rt/run-graph!)))
+
+   ;; 3. Serialize pure-EDN event log and deterministically replay on CPU with ZERO capabilities
+   (def replayed  (graph-rt/replay-graph agent-ast (edn/read-string (pr-str (:event-log executed)))))
+   (= (:outbox executed) (:outbox replayed)) ;; => true
+   ```
+
+2. **Declarative In-Tensor Agent Memory (`einsum.logic.agent.*`, `einsum.logic.memory.*`)**:
    - In-tensor relational memory cores representing knowledge bases directly as dense matrices.
    - Algebraic extract-threshold-re-embed denoising cycles executing in VRAM to eliminate context re-prompting.
    - Verified-commit memory stores ensuring durable loop state across multi-turn sessions without retraining.
 
-2. **Long-Context INT4 KV Cache & Compression (Gate 1)**:
+3. **Long-Context INT4 KV Cache & Compression (Gate 1)**:
    - Per-token group-128 INT4 KV cache quantization (`quantize-on-write post-RoPE`, `unpack-in-graph`).
    - Targets 200,000+ token working context for Gemma 4 31B inside the 24 GB VRAM budget.
 
-3. **Clojure Coding Intelligence & Autonomous Recursion (Gates 3 & 4)**:
+4. **Clojure Coding Intelligence & Autonomous Recursion (Gates 3 & 4)**:
    - Continuous capability benchmarking via `clojure_bench` and `multipl_e` test suites.
    - Minimizing human judgment cost per accepted, verified catalog entry.
 
@@ -157,6 +182,8 @@ clj-einsum/
 ├── src/
 │   ├── einsum/
 │   │   ├── core.clj          # Thin high-level entrypoint & context dispatch
+│   │   ├── graph/            # Declarative Hiccup Mealy/Verify graph runtime, CAS, capabilities & binder
+│   │   ├── agent/            # Coding agent graph, fractal autoregressive decoder graph & SCI tool loop
 │   │   ├── logic/            # Declarative Tensor Logic DSL, AST expansion, interpreter
 │   │   ├── uop/              # Pure-Clojure UOp IR, rangeify, scheduler, HIP/C99 codegen & Panama FFM runtime
 │   │   ├── models/           # Gemma 4 (E2B, E4B, 31B INT4), Gemma 3, GPT-2, SmolLM
