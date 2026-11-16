@@ -79,6 +79,99 @@
               (recur (inc i) max-idx max-val)))
           max-idx)))))
 
+(def ^:const CANONICAL-F32-NAN-BITS
+  "Canonical IEEE 754 binary32 quiet NaN bit pattern (0x7fc00000)."
+  (int 0x7fc00000))
+
+(def ^:const CANONICAL-F64-NAN-BITS
+  "Canonical IEEE 754 binary64 quiet NaN bit pattern (0x7ff8000000000000)."
+  (long 0x7ff8000000000000))
+
+(defn canonical-f32-bits
+  "Normalizes an IEEE 754 float value to canonical 32-bit integer bits:
+   - -0.0 and +0.0 both normalize to 0x00000000 (+0.0)
+   - Any NaN normalizes to 0x7fc00000 (canonical quiet NaN)"
+  ^long [v]
+  (let [d (double v)]
+    (cond
+      (Double/isNaN d) CANONICAL-F32-NAN-BITS
+      (zero? d) 0
+      :else (Float/floatToRawIntBits (float d)))))
+
+(defn canonical-f64-bits
+  "Normalizes an IEEE 754 double value to canonical 64-bit integer bits:
+   - -0.0 and +0.0 both normalize to 0x0000000000000000 (+0.0)
+   - Any NaN normalizes to 0x7ff8000000000000 (canonical quiet NaN)"
+  ^long [v]
+  (let [d (double v)]
+    (cond
+      (Double/isNaN d) CANONICAL-F64-NAN-BITS
+      (zero? d) 0
+      :else (Double/doubleToRawLongBits d))))
+
+(defn tensor-header-str
+  "Formats the canonical Bitecho tensor domain-separation header (A-D26-5 / F-D26-10):
+   \"bitecho-tensor-v1|<dtype>|<shape>\\n\"."
+  [dtype shape]
+  (str "bitecho-tensor-v1|" (name dtype) "|" (pr-str (vec shape)) "\n"))
+
+(defn primitive-array->le-bytes
+  "Serializes a primitive array into a canonical byte array prefixed with
+   \"bitecho-tensor-v1|<dtype>|<shape>\\n\" (A-D26-5 / F-D26-10) followed by little-endian
+   element bytes with IEEE 754 -0.0 -> +0.0 and quiet-NaN canonicalization (A-CARB-D26-6)."
+  (^bytes [val]
+   (primitive-array->le-bytes val nil))
+  (^bytes [val opts]
+   (let [[dtype n elem-bytes]
+         (cond
+           (instance? float-array-class val)  [:f32 (alength ^floats val) 4]
+           (instance? int-array-class val)    [:i32 (alength ^ints val) 4]
+           (instance? long-array-class val)   [:i64 (alength ^longs val) 8]
+           (instance? double-array-class val) [:f64 (alength ^doubles val) 8]
+           (instance? short-array-class val)  [:i16 (alength ^shorts val) 2]
+           (bytes? val)                       [:u8 (alength ^bytes val) 1]
+           :else                              nil)]
+     (when dtype
+       (let [eff-dtype (or (when (map? opts) (:dtype opts)) dtype)
+             eff-shape (or (when (vector? opts) opts)
+                           (when (map? opts) (:shape opts))
+                           [n])
+             hdr-bytes (.getBytes (tensor-header-str eff-dtype eff-shape) "UTF-8")
+             hdr-len (alength hdr-bytes)
+             body-len (* (long n) (long elem-bytes))
+             out (byte-array (+ hdr-len body-len))
+             _ (System/arraycopy hdr-bytes 0 out 0 hdr-len)
+             bb (.order (java.nio.ByteBuffer/wrap out hdr-len body-len) java.nio.ByteOrder/LITTLE_ENDIAN)]
+         (cond
+           (instance? float-array-class val)
+           (let [arr ^floats val]
+             (dotimes [i n]
+               (.putInt bb (int (canonical-f32-bits (aget arr i))))))
+
+           (instance? int-array-class val)
+           (let [arr ^ints val]
+             (dotimes [i n]
+               (.putInt bb (aget arr i))))
+
+           (instance? long-array-class val)
+           (let [arr ^longs val]
+             (dotimes [i n]
+               (.putLong bb (aget arr i))))
+
+           (instance? double-array-class val)
+           (let [arr ^doubles val]
+             (dotimes [i n]
+               (.putLong bb (canonical-f64-bits (aget arr i)))))
+
+           (instance? short-array-class val)
+           (let [arr ^shorts val]
+             (dotimes [i n]
+               (.putShort bb (aget arr i))))
+
+           (bytes? val)
+           (System/arraycopy val 0 out hdr-len n))
+         out)))))
+
 (def ^:private ^ThreadLocal tl-scratch
   (ThreadLocal/withInitial
    (reify java.util.function.Supplier
@@ -96,12 +189,10 @@
 (defn- digest-primitive-array
   "Computes the canonical little-endian (ByteOrder/LITTLE_ENDIAN) SHA-256 hex digest,
    byte length, shape, and optional argmax of a primitive array using a zero-allocation
-   thread-local 16 KB L1-cache scratch buffer.
-   Little-endian layout matches x86_64/ARM64 host memory, AMDGPU device memory, and
-   safetensors binary layout so host and device digests agree without byte-swapping."
+   thread-local 16 KB L1-cache scratch buffer with IEEE 754 -0.0 -> +0.0 and NaN canonicalization."
   [val]
-  (let [{:keys [^bytes ba ^java.nio.FloatBuffer fb ^java.nio.IntBuffer ib
-                ^java.nio.LongBuffer lb ^java.nio.DoubleBuffer db
+  (let [{:keys [^bytes ba ^java.nio.IntBuffer ib
+                ^java.nio.LongBuffer lb
                 ^java.nio.ShortBuffer sb ^MessageDigest md]} (.get tl-scratch)]
     (.reset md)
     (cond
@@ -111,8 +202,9 @@
         (loop [off 0]
           (when (< off n)
             (let [chunk (min 4096 (- n off))]
-              (.clear fb)
-              (.put fb arr off chunk)
+              (.clear ib)
+              (dotimes [i chunk]
+                (.put ib (int (canonical-f32-bits (aget arr (+ off i))))))
               (.update md ba 0 (* 4 chunk))
               (recur (+ off chunk)))))
         {:hex (digest->hex (.digest md))
@@ -158,8 +250,9 @@
         (loop [off 0]
           (when (< off n)
             (let [chunk (min 2048 (- n off))]
-              (.clear db)
-              (.put db arr off chunk)
+              (.clear lb)
+              (dotimes [i chunk]
+                (.put lb (canonical-f64-bits (aget arr (+ off i)))))
               (.update md ba 0 (* 8 chunk))
               (recur (+ off chunk)))))
         {:hex (digest->hex (.digest md))

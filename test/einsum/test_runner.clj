@@ -82,6 +82,7 @@
             [einsum.uop.beam-test]
             [einsum.uop.rangeify-test]
             [einsum.uop.render-test]
+            [einsum.uop.wgsl-render-test]
             [einsum.uop.runtime-test]
             [einsum.uop.schedule-test]
             [einsum.uop.e2b-integration-test]
@@ -139,6 +140,7 @@
    'einsum.uop.beam-test
    'einsum.uop.rangeify-test
    'einsum.uop.render-test
+   'einsum.uop.wgsl-render-test
    'einsum.uop.runtime-test
    'einsum.uop.schedule-test
    'einsum.uop.e2b-integration-test

@@ -801,13 +801,14 @@
 ;; -----------------------------------------------------------------------------
 
 (defn init-uop-context!
-  "Initializes a UOp backend context for `:uop`, `:uop-cpu`, or `:uop-rocm`."
+  "Initializes a UOp backend context for `:uop`, `:uop-cpu`, `:uop-rocm`, or `:uop-webgpu`."
   ([target]
    (init-uop-context! target {}))
   ([target opts]
    (let [hip (when (contains? #{:uop :uop-rocm} target)
                (init-hip-bindings!))
          uop-target (cond
+                      (contains? #{:uop-webgpu :webgpu} target) :webgpu
                       (= target :uop-cpu) :cpu
                       (= target :uop-rocm) (if (:available? hip)
                                              :rocm
@@ -815,8 +816,9 @@
                                                              {:hip hip})))
                       (= target :uop) (if (:available? hip) :rocm :cpu)
                       :else :cpu)
-         platform (if (= uop-target :rocm)
-                    (str "uop-rocm:" (:arch hip "gfx1100"))
+         platform (case uop-target
+                    :rocm (str "uop-rocm:" (:arch hip "gfx1100"))
+                    :webgpu "uop-webgpu:wgsl"
                     "uop-cpu:c99")
          ctx {:backend :uop
               :target target
