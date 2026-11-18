@@ -123,18 +123,37 @@
                 (recur (inc attempt))))))))
     (catch Throwable _ nil)))
 
+(defn- detect-intel-gpu-devices
+  [host-ram]
+  (let [clinfo-out (exec-sh "clinfo -l 2>/dev/null")]
+    (when (and clinfo-out (re-find #"(?i)Intel.*(?:Arc|Graphics|Xe)" clinfo-out))
+      (let [dev-line (or (second (re-find #"Device #0:\s+([^\n]+)" clinfo-out))
+                         "Intel(R) Arc(TM) Graphics")]
+        [{:id 0
+          :name (str/trim dev-line)
+          :arch :intel-xe
+          :vram-bytes (long (* (double host-ram) 0.85))}]))))
+
 (defn detect-hardware
-  "Inspects host system and discrete accelerators, returning a structured hardware profile.
-   Detects ROCm (RDNA3/CDNA), NVIDIA CUDA, SYCL, or falls back to CPU."
+  "Inspects host system and discrete/integrated accelerators, returning a structured hardware profile.
+   Detects ROCm (RDNA3/CDNA), Intel Arc / Xe iGPU (:uop-intel), NVIDIA CUDA, or falls back to CPU."
   []
   (let [rocm-devs (detect-rocm-devices)
         nv-devs (detect-nvidia-devices)
-        host-ram (detect-host-memory-bytes)]
+        host-ram (detect-host-memory-bytes)
+        intel-devs (when (and (empty? rocm-devs) (empty? nv-devs))
+                     (detect-intel-gpu-devices host-ram))]
     (cond
       (seq rocm-devs)
       {:backend :rocm
        :devices rocm-devs
        :primary-device (first rocm-devs)
+       :host-ram-bytes host-ram}
+
+      (seq intel-devs)
+      {:backend :uop-intel
+       :devices intel-devs
+       :primary-device (first intel-devs)
        :host-ram-bytes host-ram}
 
       (seq nv-devs)

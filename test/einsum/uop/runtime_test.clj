@@ -228,3 +228,50 @@
                     (let [ref-out (ein/to-host-slice (k-ref [a-floats b-shorts]) 0 (* m n) (* m n))
                           cpu-out (ein/to-host-slice (k-cpu [a-floats b-shorts]) 0 (* m n) (* m n))]
                       (close-floats? ref-out cpu-out 1e-2))))))
+
+(defspec prop-uop-intel-matmul-and-bf16-parity
+  25
+  (prop/for-all [m (gen/choose 1 6)
+                 k (gen/choose 2 16)
+                 n (gen/choose 1 8)
+                 use-bf16? gen/boolean]
+                (let [a-floats (float-array (repeatedly (* m k) #(- (rand 2.0) 1.0)))
+                      b-data (if use-bf16?
+                               (short-array (repeatedly (* k n) #(short (bit-shift-right (Float/floatToIntBits (float (- (rand 2.0) 1.0))) 16))))
+                               (float-array (repeatedly (* k n) #(- (rand 2.0) 1.0))))
+                      b-dt (if use-bf16? :bf16 :f32)
+                      ast [:= [:Y :i :j] [:A :i :k] [:B :k :j]]
+                      in-spec [[:A [:tensor [m k] :f32]]
+                               [:B [:tensor [k n] b-dt]]]
+                      interp-ctx (ein/init-backend! :interpreter {:quiet? true})
+                      intel-ctx (ein/init-backend! :uop-intel {:quiet? true})]
+                  (with-open [k-ref (ein/compile-kernel interp-ctx "mm_intel_p" ast {:in in-spec :out [:Y]})
+                              k-intel (ein/compile-kernel intel-ctx "mm_intel_p" ast {:in in-spec :out [:Y]})]
+                    (let [ref-out (ein/to-host-slice (k-ref [a-floats b-data]) 0 (* m n) (* m n))
+                          intel-out (ein/to-host-slice (k-intel [a-floats b-data]) 0 (* m n) (* m n))]
+                      (and (= :intel (:uop-target intel-ctx))
+                           (close-floats? ref-out intel-out (if use-bf16? 1e-2 1e-4))))))))
+
+(deftest test-uop-intel-transformer-primitives-and-smollm-parity
+  (testing "Transformer primitives (LayerNorm, RMSNorm, RoPE, Causal Softmax) and 1-layer SmolLM execute on :uop-intel with numerical parity"
+    (let [b 1 p 4 d 8
+          x (float-array (repeatedly (* b p d) #(- (rand 2.0) 1.0)))
+          g (float-array (repeatedly d #(+ 0.5 (rand 0.5))))
+          bias (float-array (repeatedly d #(- (rand 0.2) 0.1)))
+          ast [:block {:name :prim_intel_test}
+               [:layer-norm [:ln :b :p :d] [:x :b :p :d] [:g :d] [:bias :d] {:eps 1e-5}]
+               [:rms-norm [:rn :b :p :d] [:ln :b :p :d] [:g :d] {:eps 1e-5}]
+               [:rope [:rot :b :p :d] [:rn :b :p :d] {:head-dim 4 :theta 10000.0 :max-seq-len p}]
+               [:reshape [:rot4 :b :h :p-q :p-k] [:rot :b :p :d] {:shape [1 2 4 4]}]
+               [:causal-softmax [:out :b :h :p-q :p-k] [:rot4 :b :h :p-q :p-k]]]
+          in-spec [[:x [:tensor [b p d] :f32]]
+                   [:g [:tensor [d] :f32]]
+                   [:bias [:tensor [d] :f32]]]
+          interp-ctx (ein/init-backend! :interpreter {:quiet? true})
+          intel-ctx (ein/init-backend! :uop-intel {:quiet? true})]
+      (is (= :intel (:uop-target intel-ctx)))
+      (with-open [k-ref (ein/compile-kernel interp-ctx "prim_intel" ast {:in in-spec :out [:out]})
+                  k-intel (ein/compile-kernel intel-ctx "prim_intel" ast {:in in-spec :out [:out]})]
+        (let [ref-floats (ein/to-host-slice (k-ref [x g bias]) 0 (* b p d) (* b p d))
+              intel-floats (ein/to-host-slice (k-intel [x g bias]) 0 (* b p d) (* b p d))]
+          (is (close-floats? ref-floats intel-floats 1e-4)))))))

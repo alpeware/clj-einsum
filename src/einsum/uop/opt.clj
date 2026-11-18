@@ -294,7 +294,7 @@
             grid-m (* batch-heads grid-q)
             grid-n (max 1 (long (quot (+ n 16 -1) 16)))]
         (assoc ke
-               :target :rocm
+               :target target
                :gemm-2d? true
                :s-dim m-total
                :n-dim n
@@ -323,7 +323,7 @@
                    (> local-rows 1) (conj {:op :local :axis 0 :amount local-rows})
                    true (conj {:op :unroll :axis 0 :amount 4}))]
         (assoc ke
-               :target :rocm
+               :target target
                :has-group? true
                :group-size group-size
                :local-rows local-rows
@@ -341,7 +341,7 @@
                             :else 256)
             grid-blocks (long (quot (+ out-size local-threads -1) local-threads))]
         (assoc ke
-               :target :rocm
+               :target target
                :global-size [grid-blocks 1 1]
                :local-size [local-threads 1 1]
                :opts (if has-red?
@@ -355,10 +355,11 @@
   ([kernel-entry]
    (optimize-kernel kernel-entry {:target :rocm}))
   ([kernel-entry opts]
-   (let [target (:target opts :rocm)]
-     (if (and (= target :rocm) (not (:disable-catalog? opts)))
+   (let [raw-target (:target opts :rocm)
+         target (if (= raw-target :uop-intel) :intel raw-target)]
+     (if (and (contains? #{:rocm :intel} target) (not (:disable-catalog? opts)))
        (if-let [recipe (lookup-catalog kernel-entry)]
-         (let [base-ke (assoc kernel-entry :target :rocm)]
+         (let [base-ke (assoc kernel-entry :target target)]
            (if (and (:local-size recipe) (:opts recipe))
              (let [rk (or (:rangeified base-ke) base-ke)
                    out-size (long (or (:out-size base-ke) (:out-size rk) (reduce * 1 (or (:out-shape rk) (:axes base-ke) [1]))))
@@ -401,6 +402,6 @@
                       :global-size (if is-2d-gemm? [grid-n-gemm grid-m-gemm 1] [grid-blocks 1 1])
                       :opts (:opts recipe)
                       :tile-m tile-m))
-             (hand-coded-optimizations kernel-entry opts)))
-         (hand-coded-optimizations kernel-entry opts))
-       (hand-coded-optimizations kernel-entry opts)))))
+             (hand-coded-optimizations kernel-entry (assoc opts :target target))))
+         (hand-coded-optimizations kernel-entry (assoc opts :target target)))
+       (hand-coded-optimizations kernel-entry (assoc opts :target target))))))

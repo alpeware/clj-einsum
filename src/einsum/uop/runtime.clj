@@ -219,6 +219,192 @@
                     {:op op-name :hip-error rc}))))
 
 ;; -----------------------------------------------------------------------------
+;; 2b. Intel OpenCL 3.0 NEO Project Panama FFM Bindings (`/usr/lib64/libOpenCL.so.1`)
+;; -----------------------------------------------------------------------------
+
+(defonce ^:private opencl-runtime-state (atom nil))
+
+(def ^:private CL_DEVICE_TYPE_GPU (long 4))
+(def ^:private CL_DEVICE_NAME (long 0x102B))
+(def ^:private CL_DRIVER_VERSION (long 0x102D))
+(def ^:private CL_MEM_READ_WRITE (long 1))
+(def ^:private CL_MEM_USE_HOST_PTR (long 8))
+(def ^:private CL_PROGRAM_BINARY_SIZES (long 0x1165))
+(def ^:private CL_PROGRAM_BINARIES (long 0x1166))
+(def ^:private CL_PROGRAM_BUILD_LOG (long 0x1183))
+
+(defn check-cl! [^long rc ^String op-name]
+  (when-not (zero? rc)
+    (throw (ex-info (format "OpenCL runtime error in %s: error code %d" op-name rc)
+                    {:op op-name :cl-error rc}))))
+
+(defn init-opencl-bindings!
+  "Loads `libOpenCL.so.1` via Project Panama FFM and initializes the Intel GPU OpenCL 3.0 NEO context and in-order command queue.
+   Modeled on tinygrad's `tinygrad/runtime/ops_cl.py` (`CLDevice`, `CLCompiler`, `CLAllocator`).
+   Returns the OpenCL bindings map or nil if OpenCL / Intel GPU hardware is unavailable."
+  []
+  (if-let [cached @opencl-runtime-state]
+    (when (:available? cached) cached)
+    (let [state
+          (try
+            (let [cl-path (or (System/getenv "OPENCL_LIBRARY_PATH") "/usr/lib64/libOpenCL.so.1")
+                  cl-file (let [f (io/file cl-path)]
+                            (if (.exists f) f (io/file "/usr/lib64/libOpenCL.so")))]
+              (if-not (.exists cl-file)
+                {:available? false :reason "OpenCL shared library (libOpenCL.so.1) not found"}
+                (let [lib-arena (Arena/ofShared)
+                      linker (Linker/nativeLinker)
+                      cl-lookup (SymbolLookup/libraryLookup (.getAbsolutePath cl-file) lib-arena)
+                      addr ValueLayout/ADDRESS
+                      jint ValueLayout/JAVA_INT
+                      jlong ValueLayout/JAVA_LONG
+
+                      ;; clGetPlatformIDs(cl_uint num_entries, cl_platform_id* platforms, cl_uint* num_platforms) -> cl_int
+                      clGetPlatformIDs (make-downcall linker cl-lookup "clGetPlatformIDs"
+                                                      (FunctionDescriptor/of jint (into-array MemoryLayout [jint addr addr])))
+                      ;; clGetDeviceIDs(cl_platform_id platform, cl_device_type device_type, cl_uint num_entries, cl_device_id* devices, cl_uint* num_devices) -> cl_int
+                      clGetDeviceIDs (make-downcall linker cl-lookup "clGetDeviceIDs"
+                                                    (FunctionDescriptor/of jint (into-array MemoryLayout [addr jlong jint addr addr])))
+                      ;; clGetDeviceInfo(cl_device_id device, cl_device_info param_name, size_t param_value_size, void* param_value, size_t* param_value_size_ret) -> cl_int
+                      clGetDeviceInfo (make-downcall linker cl-lookup "clGetDeviceInfo"
+                                                     (FunctionDescriptor/of jint (into-array MemoryLayout [addr jint jlong addr addr])))
+                      ;; clCreateContext(const cl_context_properties* props, cl_uint num_devs, const cl_device_id* devs, void* pfn_notify, void* user_data, cl_int* errcode_ret) -> cl_context
+                      clCreateContext (make-downcall linker cl-lookup "clCreateContext"
+                                                     (FunctionDescriptor/of addr (into-array MemoryLayout [addr jint addr addr addr addr])))
+                      ;; clCreateCommandQueueWithProperties(cl_context ctx, cl_device_id dev, const cl_queue_properties* props, cl_int* errcode_ret) -> cl_command_queue
+                      clCreateCommandQueueWithProperties (make-downcall linker cl-lookup "clCreateCommandQueueWithProperties"
+                                                                        (FunctionDescriptor/of addr (into-array MemoryLayout [addr addr addr addr])))
+                      ;; clCreateBuffer(cl_context ctx, cl_mem_flags flags, size_t size, void* host_ptr, cl_int* errcode_ret) -> cl_mem
+                      clCreateBuffer (make-downcall linker cl-lookup "clCreateBuffer"
+                                                    (FunctionDescriptor/of addr (into-array MemoryLayout [addr jlong jlong addr addr])))
+                      ;; clReleaseMemObject(cl_mem memobj) -> cl_int
+                      clReleaseMemObject (make-downcall linker cl-lookup "clReleaseMemObject"
+                                                        (FunctionDescriptor/of jint (into-array MemoryLayout [addr])))
+                      ;; clEnqueueWriteBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking, size_t offset, size_t size, const void* ptr, cl_uint n_wait, const cl_event* wait_list, cl_event* event) -> cl_int
+                      clEnqueueWriteBuffer (make-downcall linker cl-lookup "clEnqueueWriteBuffer"
+                                                          (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr jint jlong jlong addr jint addr addr])))
+                      ;; clEnqueueReadBuffer(cl_command_queue q, cl_mem buf, cl_bool blocking, size_t offset, size_t size, void* ptr, cl_uint n_wait, const cl_event* wait_list, cl_event* event) -> cl_int
+                      clEnqueueReadBuffer (make-downcall linker cl-lookup "clEnqueueReadBuffer"
+                                                         (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr jint jlong jlong addr jint addr addr])))
+                      ;; clCreateProgramWithSource(cl_context ctx, cl_uint count, const char** strings, const size_t* lengths, cl_int* errcode_ret) -> cl_program
+                      clCreateProgramWithSource (make-downcall linker cl-lookup "clCreateProgramWithSource"
+                                                               (FunctionDescriptor/of addr (into-array MemoryLayout [addr jint addr addr addr])))
+                      ;; clCreateProgramWithBinary(cl_context ctx, cl_uint num_devices, const cl_device_id* device_list, const size_t* lengths, const unsigned char** binaries, cl_int* binary_status, cl_int* errcode_ret) -> cl_program
+                      clCreateProgramWithBinary (make-downcall linker cl-lookup "clCreateProgramWithBinary"
+                                                               (FunctionDescriptor/of addr (into-array MemoryLayout [addr jint addr addr addr addr addr])))
+                      ;; clBuildProgram(cl_program prog, cl_uint num_devices, const cl_device_id* device_list, const char* options, void* pfn_notify, void* user_data) -> cl_int
+                      clBuildProgram (make-downcall linker cl-lookup "clBuildProgram"
+                                                    (FunctionDescriptor/of jint (into-array MemoryLayout [addr jint addr addr addr addr])))
+                      ;; clGetProgramInfo(cl_program prog, cl_program_info param_name, size_t param_value_size, void* param_value, size_t* param_value_size_ret) -> cl_int
+                      clGetProgramInfo (make-downcall linker cl-lookup "clGetProgramInfo"
+                                                      (FunctionDescriptor/of jint (into-array MemoryLayout [addr jint jlong addr addr])))
+                      ;; clGetProgramBuildInfo(cl_program prog, cl_device_id dev, cl_program_build_info param_name, size_t param_value_size, void* param_value, size_t* param_value_size_ret) -> cl_int
+                      clGetProgramBuildInfo (make-downcall linker cl-lookup "clGetProgramBuildInfo"
+                                                           (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr jint jlong addr addr])))
+                      ;; clReleaseProgram(cl_program prog) -> cl_int
+                      clReleaseProgram (make-downcall linker cl-lookup "clReleaseProgram"
+                                                      (FunctionDescriptor/of jint (into-array MemoryLayout [addr])))
+                      ;; clCreateKernel(cl_program prog, const char* kernel_name, cl_int* errcode_ret) -> cl_kernel
+                      clCreateKernel (make-downcall linker cl-lookup "clCreateKernel"
+                                                    (FunctionDescriptor/of addr (into-array MemoryLayout [addr addr addr])))
+                      ;; clSetKernelArg(cl_kernel kernel, cl_uint arg_index, size_t arg_size, const void* arg_value) -> cl_int
+                      clSetKernelArg (make-downcall linker cl-lookup "clSetKernelArg"
+                                                    (FunctionDescriptor/of jint (into-array MemoryLayout [addr jint jlong addr])))
+                      ;; clEnqueueNDRangeKernel(cl_command_queue q, cl_kernel kernel, cl_uint work_dim, const size_t* global_work_offset, const size_t* global_work_size, const size_t* local_work_size, cl_uint n_wait, const cl_event* wait_list, cl_event* event) -> cl_int
+                      clEnqueueNDRangeKernel (make-downcall linker cl-lookup "clEnqueueNDRangeKernel"
+                                                            (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr jint addr addr addr jint addr addr])))
+                      ;; clFinish(cl_command_queue q) -> cl_int
+                      clFinish (make-downcall linker cl-lookup "clFinish"
+                                              (FunctionDescriptor/of jint (into-array MemoryLayout [addr])))]
+                  (with-open [tmp (Arena/ofConfined)]
+                    (let [plat-slot (.allocate tmp ValueLayout/ADDRESS)
+                          nplat-slot (.allocate tmp ValueLayout/JAVA_INT)
+                          rc-plat (int (.invokeWithArguments clGetPlatformIDs (into-array Object [(int 1) plat-slot nplat-slot])))
+                          nplat (if (zero? rc-plat) (.get nplat-slot ValueLayout/JAVA_INT 0) 0)]
+                      (if-not (and (zero? rc-plat) (pos? nplat))
+                        {:available? false :reason (format "clGetPlatformIDs=%d, count=%d" rc-plat nplat)}
+                        (let [plat (.get plat-slot ValueLayout/ADDRESS 0)
+                              dev-slot (.allocate lib-arena ValueLayout/ADDRESS)
+                              ndev-slot (.allocate tmp ValueLayout/JAVA_INT)
+                              rc-dev (int (.invokeWithArguments clGetDeviceIDs
+                                                                (into-array Object [plat CL_DEVICE_TYPE_GPU (int 1) dev-slot ndev-slot])))
+                              ndev (if (zero? rc-dev) (.get ndev-slot ValueLayout/JAVA_INT 0) 0)]
+                          (if-not (and (zero? rc-dev) (pos? ndev))
+                            {:available? false :reason (format "clGetDeviceIDs=%d, count=%d" rc-dev ndev)}
+                            (let [dev (.get dev-slot ValueLayout/ADDRESS 0)
+                                  err-slot (.allocate tmp ValueLayout/JAVA_INT)
+                                  cl-ctx ^MemorySegment (.invokeWithArguments clCreateContext
+                                                                              (into-array Object [MemorySegment/NULL (int 1) dev-slot
+                                                                                                  MemorySegment/NULL MemorySegment/NULL err-slot]))
+                                  rc-ctx (.get err-slot ValueLayout/JAVA_INT 0)
+                                  cl-queue ^MemorySegment (when (zero? rc-ctx)
+                                                            (.invokeWithArguments clCreateCommandQueueWithProperties
+                                                                                  (into-array Object [cl-ctx dev MemorySegment/NULL err-slot])))
+                                  rc-q (if (zero? rc-ctx) (.get err-slot ValueLayout/JAVA_INT 0) rc-ctx)
+                                  dev-name (with-open [info-tmp (Arena/ofConfined)]
+                                             (let [sz-slot (.allocate info-tmp ValueLayout/JAVA_LONG)
+                                                   rc0 (int (.invokeWithArguments clGetDeviceInfo
+                                                                                  (into-array Object [dev (int CL_DEVICE_NAME) (long 0) MemorySegment/NULL sz-slot])))]
+                                               (if (zero? rc0)
+                                                 (let [sz (max 1 (.get sz-slot ValueLayout/JAVA_LONG 0))
+                                                       buf (.allocate info-tmp (inc sz))
+                                                       _ (.invokeWithArguments clGetDeviceInfo
+                                                                               (into-array Object [dev (int CL_DEVICE_NAME) (long sz) buf MemorySegment/NULL]))
+                                                       ba (byte-array (int (dec sz)))]
+                                                   (MemorySegment/copy buf ValueLayout/JAVA_BYTE 0 ba 0 (int (dec sz)))
+                                                   (.trim (String. ba java.nio.charset.StandardCharsets/UTF_8)))
+                                                 "Intel(R) Arc(TM) Graphics")))
+                                  drv-ver (with-open [info-tmp (Arena/ofConfined)]
+                                            (let [sz-slot (.allocate info-tmp ValueLayout/JAVA_LONG)
+                                                  rc0 (int (.invokeWithArguments clGetDeviceInfo
+                                                                                 (into-array Object [dev (int CL_DRIVER_VERSION) (long 0) MemorySegment/NULL sz-slot])))]
+                                              (if (zero? rc0)
+                                                (let [sz (max 1 (.get sz-slot ValueLayout/JAVA_LONG 0))
+                                                      buf (.allocate info-tmp (inc sz))
+                                                      _ (.invokeWithArguments clGetDeviceInfo
+                                                                              (into-array Object [dev (int CL_DRIVER_VERSION) (long sz) buf MemorySegment/NULL]))
+                                                      ba (byte-array (int (dec sz)))]
+                                                  (MemorySegment/copy buf ValueLayout/JAVA_BYTE 0 ba 0 (int (dec sz)))
+                                                  (.trim (String. ba java.nio.charset.StandardCharsets/UTF_8)))
+                                                "NEO")))]
+                              (if (and (zero? rc-ctx) (zero? rc-q))
+                                {:available? true
+                                 :device-count ndev
+                                 :device-name dev-name
+                                 :driver-version drv-ver
+                                 :arch "xe2-lpg"
+                                 :platform-handle plat
+                                 :device-handle dev
+                                 :device-slot dev-slot
+                                 :context-handle cl-ctx
+                                 :queue-handle cl-queue
+                                 :clCreateBuffer clCreateBuffer
+                                 :clReleaseMemObject clReleaseMemObject
+                                 :clEnqueueWriteBuffer clEnqueueWriteBuffer
+                                 :clEnqueueReadBuffer clEnqueueReadBuffer
+                                 :clCreateProgramWithSource clCreateProgramWithSource
+                                 :clCreateProgramWithBinary clCreateProgramWithBinary
+                                 :clBuildProgram clBuildProgram
+                                 :clGetProgramInfo clGetProgramInfo
+                                 :clGetProgramBuildInfo clGetProgramBuildInfo
+                                 :clReleaseProgram clReleaseProgram
+                                 :clCreateKernel clCreateKernel
+                                 :clSetKernelArg clSetKernelArg
+                                 :clEnqueueNDRangeKernel clEnqueueNDRangeKernel
+                                 :clFinish clFinish}
+                                {:available? false
+                                 :reason (format "clCreateContext=%d, clCreateCommandQueue=%d" rc-ctx rc-q)}))))))))))
+            (catch Throwable t
+              {:available? false :reason (.getMessage t)}))]
+      (reset! opencl-runtime-state state)
+      (when (:available? state) state))))
+
+(defn intel-available?
+  "Returns true if Intel OpenCL GPU runtime bindings are available on this system."
+  []
+  (boolean (:available? (init-opencl-bindings!))))
+
+;; -----------------------------------------------------------------------------
 ;; 3. Device Buffer Allocation, Host <-> Device Transfers, & Cleanup
 ;; -----------------------------------------------------------------------------
 
@@ -234,7 +420,8 @@
         storage-dt (or dtype :f32)
         elem-count (long (reduce * 1 shape))
         byte-size (max 8 (* elem-count (dtype-byte-size storage-dt)))]
-    (if (= target :rocm)
+    (cond
+      (= target :rocm)
       (let [hip (or (:hip ctx) (init-hip-bindings!))
             ^MethodHandle hipMalloc (:hipMalloc hip)]
         (with-open [tmp (Arena/ofConfined)]
@@ -272,6 +459,29 @@
                  :arena buf-arena
                  :host-registered-seg seg
                  :owned? true})))))
+
+      (= target :intel)
+      (let [cl (or (:opencl ctx) (init-opencl-bindings!))
+            ^MethodHandle clCreateBuffer (:clCreateBuffer cl)
+            cl-ctx (:context-handle cl)]
+        (with-open [tmp (Arena/ofConfined)]
+          (let [err-slot (.allocate tmp ValueLayout/JAVA_INT)
+                cl-mem ^MemorySegment (.invokeWithArguments clCreateBuffer
+                                                            (into-array Object [cl-ctx CL_MEM_READ_WRITE (long byte-size)
+                                                                                MemorySegment/NULL err-slot]))
+                rc (.get err-slot ValueLayout/JAVA_INT 0)]
+            (check-cl! rc "clCreateBuffer")
+            {:uop-buffer? true
+             :target :intel
+             :dtype storage-dt
+             :orig-dtype storage-dt
+             :shape (vec shape)
+             :size elem-count
+             :byte-size byte-size
+             :ptr cl-mem
+             :owned? true})))
+
+      :else
       (let [buf-arena (Arena/ofShared)
             seg (.allocate buf-arena (long byte-size) 64)]
         {:uop-buffer? true
@@ -286,11 +496,12 @@
          :owned? true}))))
 
 (defn destroy-buffer!
-  "Frees a UOp device buffer (`hipFree` on `:rocm` or closes shared `Arena` on `:cpu`)."
+  "Frees a UOp device buffer (`hipFree` on `:rocm`, `clReleaseMemObject` on `:intel`, or closes shared `Arena` on `:cpu`)."
   [ctx buf]
   (when (and (uop-buffer? buf) (:owned? buf))
     (try
-      (if (= :rocm (:target buf))
+      (case (:target buf)
+        :rocm
         (when-let [hip (or (:hip ctx) @hip-runtime-state)]
           (if-let [host-seg (:host-registered-seg buf)]
             (let [^MethodHandle hip-host-unreg (:hipHostUnregister hip)
@@ -303,6 +514,17 @@
               (when (and dptr (not (.equals MemorySegment/NULL dptr)))
                 (let [rc (int (.invokeWithArguments hipFree (into-array Object [dptr])))]
                   (check-hip! rc "hipFree"))))))
+
+        :intel
+        (when-let [cl (or (:opencl ctx) @opencl-runtime-state)]
+          (let [^MethodHandle clReleaseMemObject (:clReleaseMemObject cl)
+                ^MemorySegment cl-mem (:ptr buf)]
+            (when (and cl-mem (not (.equals MemorySegment/NULL cl-mem)))
+              (let [rc (int (.invokeWithArguments clReleaseMemObject (into-array Object [cl-mem])))]
+                (check-cl! rc "clReleaseMemObject"))))
+          (when-let [^Arena a (:arena buf)]
+            (.close a)))
+
         (when-let [^Arena a (:arena buf)]
           (.close a)))
       (catch Throwable _ nil))))
@@ -495,7 +717,7 @@
                       {:type (class host-data) :dtype orig-dtype})))))
 
 (defn host->device
-  "Transfers `host-data` into a UOp device buffer (`:cpu` off-heap `MemorySegment` or `:rocm` VRAM pointer)."
+  "Transfers `host-data` into a UOp device buffer (`:cpu` off-heap `MemorySegment`, `:intel` OpenCL `cl_mem`, or `:rocm` VRAM pointer)."
   [ctx host-data shape dtype]
   (if (uop-buffer? host-data)
     host-data
@@ -517,58 +739,125 @@
          :byte-size (.byteSize ^MemorySegment host-data)
          :ptr ^MemorySegment host-data
          :owned? false}
-        ;; Fast zero-copy path on ROCm if host-data is a MemorySegment >= 4 GiB: register with hipHostRegister!
-        (if (and (= target :rocm)
-                 (instance? MemorySegment host-data)
-                 (= (or dtype :f32) storage-dt)
-                 (>= (.byteSize ^MemorySegment host-data) (* elem-count (dtype-byte-size storage-dt)))
-                 (>= byte-size 4294967296))
-          (let [hip (or (:hip ctx) (init-hip-bindings!))
-                ^MethodHandle hip-host-reg (:hipHostRegister hip)
-                ^MethodHandle hip-host-get-dev (:hipHostGetDevicePointer hip)]
-            (with-open [tmp (Arena/ofConfined)]
-              (let [rc-reg (int (.invokeWithArguments hip-host-reg (into-array Object [host-data (long byte-size) (int 2)])))
-                    _ (check-hip! rc-reg "hipHostRegister (direct)")
-                    dev-ptr-slot (.allocate tmp ValueLayout/ADDRESS)
-                    rc-get (int (.invokeWithArguments hip-host-get-dev (into-array Object [dev-ptr-slot host-data (int 0)])))
-                    _ (check-hip! rc-get "hipHostGetDevicePointer (direct)")
-                    dptr (.get dev-ptr-slot ValueLayout/ADDRESS 0)]
-                {:uop-buffer? true
-                 :target :rocm
-                 :dtype storage-dt
-                 :orig-dtype storage-dt
-                 :shape (vec shape)
-                 :size elem-count
-                 :byte-size byte-size
-                 :ptr dptr
-                 :host-registered-seg host-data
-                 :owned? true})))
-          (let [dev-buf (allocate-device-buffer ctx shape storage-dt)]
-            (if (= target :rocm)
-              (let [hip (or (:hip ctx) (init-hip-bindings!))
-                    ^MethodHandle hipMemcpy (:hipMemcpy hip)]
-                (if (:host-registered-seg dev-buf)
-                  (populate-host-segment! (:host-registered-seg dev-buf) host-data elem-count (or dtype :f32) storage-dt)
-                  (if (and (instance? MemorySegment host-data)
-                           (= (or dtype :f32) storage-dt)
-                           (>= (.byteSize ^MemorySegment host-data) (* elem-count (dtype-byte-size storage-dt))))
-                    (let [rc (int (.invokeWithArguments hipMemcpy
-                                                        (into-array Object [(:ptr dev-buf)
-                                                                            ^MemorySegment host-data
-                                                                            (long (* elem-count (dtype-byte-size storage-dt)))
-                                                                            (int 1)])))]
-                      (check-hip! rc "hipMemcpy(HtoD direct)"))
-                    (with-open [staging (Arena/ofConfined)]
-                      (let [stage-seg (.allocate staging (long byte-size) 64)
-                            _ (populate-host-segment! stage-seg host-data elem-count (or dtype :f32) storage-dt)
-                            rc (int (.invokeWithArguments hipMemcpy
+        ;; Fast zero-copy unified-memory path on Intel Arc iGPU if `host-data` is already an off-heap MemorySegment (e.g. mmap safetensors!)
+        ;; If CL_MEM_USE_HOST_PTR fails on a read-only FileChannel mmap page (e.g. CL_OUT_OF_HOST_MEMORY = -6),
+        ;; falls back cleanly to standard device buffer allocation + direct HtoD copy from the MemorySegment.
+        (if-let [zero-copy-intel-buf
+                 (when (and (= target :intel)
+                            (instance? MemorySegment host-data)
+                            (= (or dtype :f32) storage-dt)
+                            (>= (.byteSize ^MemorySegment host-data) (* elem-count (dtype-byte-size storage-dt))))
+                   (let [cl (or (:opencl ctx) (init-opencl-bindings!))
+                         ^MethodHandle clCreateBuffer (:clCreateBuffer cl)
+                         cl-ctx (:context-handle cl)]
+                     (with-open [tmp (Arena/ofConfined)]
+                       (let [err-slot (.allocate tmp ValueLayout/JAVA_INT)
+                             flags (bit-or CL_MEM_READ_WRITE CL_MEM_USE_HOST_PTR)
+                             cl-mem ^MemorySegment (.invokeWithArguments clCreateBuffer
+                                                                         (into-array Object [cl-ctx (long flags)
+                                                                                             (long (* elem-count (dtype-byte-size storage-dt)))
+                                                                                             ^MemorySegment host-data err-slot]))
+                             rc (.get err-slot ValueLayout/JAVA_INT 0)]
+                         (when (zero? rc)
+                           {:uop-buffer? true
+                            :target :intel
+                            :dtype storage-dt
+                            :orig-dtype storage-dt
+                            :shape (vec shape)
+                            :size elem-count
+                            :byte-size byte-size
+                            :ptr cl-mem
+                            :host-registered-seg host-data
+                            :owned? true})))))]
+          zero-copy-intel-buf
+          ;; Fast zero-copy path on ROCm if host-data is a MemorySegment >= 4 GiB: register with hipHostRegister!
+          (if (and (= target :rocm)
+                   (instance? MemorySegment host-data)
+                   (= (or dtype :f32) storage-dt)
+                   (>= (.byteSize ^MemorySegment host-data) (* elem-count (dtype-byte-size storage-dt)))
+                   (>= byte-size 4294967296))
+            (let [hip (or (:hip ctx) (init-hip-bindings!))
+                  ^MethodHandle hip-host-reg (:hipHostRegister hip)
+                  ^MethodHandle hip-host-get-dev (:hipHostGetDevicePointer hip)]
+              (with-open [tmp (Arena/ofConfined)]
+                (let [rc-reg (int (.invokeWithArguments hip-host-reg (into-array Object [host-data (long byte-size) (int 2)])))
+                      _ (check-hip! rc-reg "hipHostRegister (direct)")
+                      dev-ptr-slot (.allocate tmp ValueLayout/ADDRESS)
+                      rc-get (int (.invokeWithArguments hip-host-get-dev (into-array Object [dev-ptr-slot host-data (int 0)])))
+                      _ (check-hip! rc-get "hipHostGetDevicePointer (direct)")
+                      dptr (.get dev-ptr-slot ValueLayout/ADDRESS 0)]
+                  {:uop-buffer? true
+                   :target :rocm
+                   :dtype storage-dt
+                   :orig-dtype storage-dt
+                   :shape (vec shape)
+                   :size elem-count
+                   :byte-size byte-size
+                   :ptr dptr
+                   :host-registered-seg host-data
+                   :owned? true})))
+            (let [dev-buf (allocate-device-buffer ctx shape storage-dt)]
+              (case target
+                :rocm
+                (let [hip (or (:hip ctx) (init-hip-bindings!))
+                      ^MethodHandle hipMemcpy (:hipMemcpy hip)]
+                  (if (:host-registered-seg dev-buf)
+                    (populate-host-segment! (:host-registered-seg dev-buf) host-data elem-count (or dtype :f32) storage-dt)
+                    (if (and (instance? MemorySegment host-data)
+                             (= (or dtype :f32) storage-dt)
+                             (>= (.byteSize ^MemorySegment host-data) (* elem-count (dtype-byte-size storage-dt))))
+                      (let [rc (int (.invokeWithArguments hipMemcpy
                                                           (into-array Object [(:ptr dev-buf)
-                                                                              stage-seg
+                                                                              ^MemorySegment host-data
                                                                               (long (* elem-count (dtype-byte-size storage-dt)))
                                                                               (int 1)])))]
-                        (check-hip! rc "hipMemcpy(HtoD staged)"))))))
-              (populate-host-segment! (:ptr dev-buf) host-data elem-count (or dtype :f32) storage-dt))
-            dev-buf))))))
+                        (check-hip! rc "hipMemcpy(HtoD direct)"))
+                      (with-open [staging (Arena/ofConfined)]
+                        (let [stage-seg (.allocate staging (long byte-size) 64)
+                              _ (populate-host-segment! stage-seg host-data elem-count (or dtype :f32) storage-dt)
+                              rc (int (.invokeWithArguments hipMemcpy
+                                                            (into-array Object [(:ptr dev-buf)
+                                                                                stage-seg
+                                                                                (long (* elem-count (dtype-byte-size storage-dt)))
+                                                                                (int 1)])))]
+                          (check-hip! rc "hipMemcpy(HtoD staged)"))))))
+
+                :intel
+                (let [cl (or (:opencl ctx) (init-opencl-bindings!))
+                      ^MethodHandle clEnqueueWriteBuffer (:clEnqueueWriteBuffer cl)
+                      cl-queue (:queue-handle cl)
+                      copy-bytes (long (* elem-count (dtype-byte-size storage-dt)))]
+                  (if (and (instance? MemorySegment host-data)
+                           (= (or dtype :f32) storage-dt)
+                           (>= (.byteSize ^MemorySegment host-data) copy-bytes))
+                    (let [rc (int (.invokeWithArguments clEnqueueWriteBuffer
+                                                        (into-array Object [cl-queue
+                                                                            (:ptr dev-buf)
+                                                                            (int 1)
+                                                                            (long 0)
+                                                                            (long copy-bytes)
+                                                                            ^MemorySegment host-data
+                                                                            (int 0)
+                                                                            MemorySegment/NULL
+                                                                            MemorySegment/NULL])))]
+                      (check-cl! rc "clEnqueueWriteBuffer(HtoD direct)"))
+                    (with-open [staging (Arena/ofConfined)]
+                      (let [stage-seg (.allocate staging (long (max 8 copy-bytes)) 64)
+                            _ (populate-host-segment! stage-seg host-data elem-count (or dtype :f32) storage-dt)
+                            rc (int (.invokeWithArguments clEnqueueWriteBuffer
+                                                          (into-array Object [cl-queue
+                                                                              (:ptr dev-buf)
+                                                                              (int 1)
+                                                                              (long 0)
+                                                                              (long (max 8 copy-bytes))
+                                                                              stage-seg
+                                                                              (int 0)
+                                                                              MemorySegment/NULL
+                                                                              MemorySegment/NULL])))]
+                        (check-cl! rc "clEnqueueWriteBuffer(HtoD staged)")))))
+
+                (populate-host-segment! (:ptr dev-buf) host-data elem-count (or dtype :f32) storage-dt))
+              dev-buf)))))))
 
 (defn- segment->floats!
   [^MemorySegment seg ^floats out ^long elem-count dt]
@@ -597,7 +886,8 @@
    (let [elem-count (min (long (:size uop-buf n-elements)) n-elements)
          dt (:dtype uop-buf :f32)
          ^floats out (float-array elem-count)]
-     (if (= :rocm (:target uop-buf))
+     (case (:target uop-buf)
+       :rocm
        (let [hip (or (:hip ctx) (init-hip-bindings!))
              ^MethodHandle hipMemcpy (:hipMemcpy hip)
              byte-len (* elem-count (dtype-byte-size dt))]
@@ -610,6 +900,27 @@
                                                                    (int 2)])))]
              (check-hip! rc "hipMemcpy(DtoH)")
              (segment->floats! stage-seg out elem-count dt))))
+
+       :intel
+       (let [cl (or (:opencl ctx) (init-opencl-bindings!))
+             ^MethodHandle clEnqueueReadBuffer (:clEnqueueReadBuffer cl)
+             cl-queue (:queue-handle cl)
+             byte-len (* elem-count (dtype-byte-size dt))]
+         (with-open [staging (Arena/ofConfined)]
+           (let [stage-seg (.allocate staging (long (max 8 byte-len)) 64)
+                 rc (int (.invokeWithArguments clEnqueueReadBuffer
+                                               (into-array Object [cl-queue
+                                                                   (:ptr uop-buf)
+                                                                   (int 1)
+                                                                   (long 0)
+                                                                   (long (max 8 byte-len))
+                                                                   stage-seg
+                                                                   (int 0)
+                                                                   MemorySegment/NULL
+                                                                   MemorySegment/NULL])))]
+             (check-cl! rc "clEnqueueReadBuffer(DtoH)")
+             (segment->floats! stage-seg out elem-count dt))))
+
        (let [^MemorySegment seg (:ptr uop-buf)]
          (segment->floats! seg out elem-count dt)))
      out)))
@@ -619,7 +930,8 @@
   ^ints [ctx uop-buf ^long n-elements]
   (let [elem-count (min (long (:size uop-buf n-elements)) n-elements)
         out (int-array elem-count)]
-    (if (= :rocm (:target uop-buf))
+    (case (:target uop-buf)
+      :rocm
       (let [hip (or (:hip ctx) (init-hip-bindings!))
             ^MethodHandle hipMemcpy (:hipMemcpy hip)
             byte-len (* elem-count 4)]
@@ -632,6 +944,27 @@
                                                                   (int 2)])))]
             (check-hip! rc "hipMemcpy(DtoH int)")
             (MemorySegment/copy stage-seg ValueLayout/JAVA_INT 0 out 0 (int elem-count)))))
+
+      :intel
+      (let [cl (or (:opencl ctx) (init-opencl-bindings!))
+            ^MethodHandle clEnqueueReadBuffer (:clEnqueueReadBuffer cl)
+            cl-queue (:queue-handle cl)
+            byte-len (* elem-count 4)]
+        (with-open [staging (Arena/ofConfined)]
+          (let [stage-seg (.allocate staging (long (max 8 byte-len)) 64)
+                rc (int (.invokeWithArguments clEnqueueReadBuffer
+                                              (into-array Object [cl-queue
+                                                                  (:ptr uop-buf)
+                                                                  (int 1)
+                                                                  (long 0)
+                                                                  (long (max 8 byte-len))
+                                                                  stage-seg
+                                                                  (int 0)
+                                                                  MemorySegment/NULL
+                                                                  MemorySegment/NULL])))]
+            (check-cl! rc "clEnqueueReadBuffer(DtoH int)")
+            (MemorySegment/copy stage-seg ValueLayout/JAVA_INT 0 out 0 (int elem-count)))))
+
       (let [^MemorySegment seg (:ptr uop-buf)]
         (MemorySegment/copy seg ValueLayout/JAVA_INT 0 out 0 (int elem-count))))
     out))
@@ -796,28 +1129,168 @@
               (.put compiled-module-cache mod-hash mod-entry)
               mod-entry))))))
 
+(defn compile-intel-module!
+  "Compiles a batched OpenCL C 2.0 translation unit containing all unique kernels for a schedule
+   into an Intel NEO device binary via `libOpenCL.so.1` (cached on disk in `~/.cache/clj_einsum/uop/`),
+   modeled on tinygrad's `CLCompiler` + `CLDevice.function` (`tinygrad/runtime/ops_cl.py`),
+   and resolves `cl_kernel` handles."
+  [ctx unique-rendered-kernels]
+  (let [cl (or (:opencl ctx) (init-opencl-bindings!))
+        dev-name (or (:device-name cl) "intel-arc")
+        drv-ver (or (:driver-version cl) "neo")
+        cl-ctx (:context-handle cl)
+        cl-dev (:device-handle cl)
+        dev-slot (:device-slot cl)
+        sb (StringBuilder.)
+        _ (.append sb "// Generated by clj-einsum UOp Batched Intel OpenCL Module (:uop-intel)\n")
+        _ (.append sb "#define __constant__ __constant\n")
+        _ (.append sb "#define __shared__ __local\n")
+        _ (.append sb "#define __syncthreads() barrier(CLK_LOCAL_MEM_FENCE)\n")
+        _ (.append sb "#define exp2f(x) exp2((float)(x))\n")
+        _ (.append sb "#define log2f(x) log2((float)(x))\n")
+        _ (.append sb "#define sinf(x) sin((float)(x))\n")
+        _ (.append sb "#define cosf(x) cos((float)(x))\n")
+        _ (.append sb "#define sqrtf(x) sqrt((float)(x))\n")
+        _ (.append sb "#define truncf(x) trunc((float)(x))\n\n")
+        _ (.append sb "static inline float bf16_to_f32(unsigned short x) {\n  union { unsigned int u; float f; } v;\n  v.u = ((unsigned int)x) << 16;\n  return v.f;\n}\n")
+        _ (.append sb "static inline unsigned short f32_to_bf16(float x) {\n  union { float f; unsigned int u; } v;\n  v.f = x;\n  return (unsigned short)((v.u + 0x7fffU + ((v.u >> 16) & 1U)) >> 16);\n}\n\n")
+        _ (doseq [rk unique-rendered-kernels]
+            (.append sb (:canonical-body rk))
+            (.append sb "\n"))
+        full-src (.toString sb)
+        build-opts "-cl-std=CL2.0 -cl-mad-enable -cl-no-signed-zeros"
+        mod-hash (subs (sha256-hex (str dev-name ":" drv-ver ":" build-opts ":" full-src)) 0 24)]
+    (or (.get compiled-module-cache mod-hash)
+        (let [cache-dir (ensure-cache-dir!)
+              bin-file (io/file cache-dir (str "uop_intel_" mod-hash ".clbin"))
+              ^MethodHandle clCreateProgramWithSource (:clCreateProgramWithSource cl)
+              ^MethodHandle clCreateProgramWithBinary (:clCreateProgramWithBinary cl)
+              ^MethodHandle clBuildProgram (:clBuildProgram cl)
+              ^MethodHandle clGetProgramInfo (:clGetProgramInfo cl)
+              ^MethodHandle clGetProgramBuildInfo (:clGetProgramBuildInfo cl)
+              ^MethodHandle clCreateKernel (:clCreateKernel cl)]
+          (with-open [arena (Arena/ofConfined)]
+            (let [err-slot (.allocate arena ValueLayout/JAVA_INT)
+                  opts-seg (.allocateFrom arena build-opts)
+                  ^MemorySegment prog
+                  (if (.exists bin-file)
+                    (let [^bytes bin-bytes (Files/readAllBytes (.toPath bin-file))
+                          bin-len (alength bin-bytes)
+                          bin-seg (.allocate arena bin-len 64)
+                          _ (MemorySegment/copy bin-bytes 0 bin-seg ValueLayout/JAVA_BYTE 0 bin-len)
+                          len-slot (.allocate arena ValueLayout/JAVA_LONG)
+                          _ (.set len-slot ValueLayout/JAVA_LONG 0 (long bin-len))
+                          bin-ptr-slot (.allocate arena ValueLayout/ADDRESS)
+                          _ (.set bin-ptr-slot ValueLayout/ADDRESS 0 bin-seg)
+                          status-slot (.allocate arena ValueLayout/JAVA_INT)
+                          p ^MemorySegment (.invokeWithArguments clCreateProgramWithBinary
+                                                                 (into-array Object [cl-ctx (int 1) dev-slot len-slot
+                                                                                     bin-ptr-slot status-slot err-slot]))
+                          rc-create (.get err-slot ValueLayout/JAVA_INT 0)
+                          _ (check-cl! rc-create "clCreateProgramWithBinary")
+                          rc-build (int (.invokeWithArguments clBuildProgram
+                                                              (into-array Object [p (int 1) dev-slot opts-seg
+                                                                                  MemorySegment/NULL MemorySegment/NULL])))]
+                      (check-cl! rc-build "clBuildProgram(binary)")
+                      p)
+                    (let [src-seg (.allocateFrom arena full-src)
+                          src-ptr-slot (.allocate arena ValueLayout/ADDRESS)
+                          _ (.set src-ptr-slot ValueLayout/ADDRESS 0 src-seg)
+                          p ^MemorySegment (.invokeWithArguments clCreateProgramWithSource
+                                                                 (into-array Object [cl-ctx (int 1) src-ptr-slot
+                                                                                     MemorySegment/NULL err-slot]))
+                          rc-create (.get err-slot ValueLayout/JAVA_INT 0)
+                          _ (check-cl! rc-create "clCreateProgramWithSource")
+                          rc-build (int (.invokeWithArguments clBuildProgram
+                                                              (into-array Object [p (int 1) dev-slot opts-seg
+                                                                                  MemorySegment/NULL MemorySegment/NULL])))]
+                      (when-not (zero? rc-build)
+                        (let [log-sz-slot (.allocate arena ValueLayout/JAVA_LONG)
+                              _ (.invokeWithArguments clGetProgramBuildInfo
+                                                      (into-array Object [p cl-dev (int CL_PROGRAM_BUILD_LOG)
+                                                                          (long 0) MemorySegment/NULL log-sz-slot]))
+                              log-sz (max 1 (.get log-sz-slot ValueLayout/JAVA_LONG 0))
+                              log-seg (.allocate arena (inc log-sz))
+                              _ (.invokeWithArguments clGetProgramBuildInfo
+                                                      (into-array Object [p cl-dev (int CL_PROGRAM_BUILD_LOG)
+                                                                          (long log-sz) log-seg MemorySegment/NULL]))
+                              log-bytes (byte-array (int log-sz))
+                              _ (MemorySegment/copy log-seg ValueLayout/JAVA_BYTE 0 log-bytes 0 (int log-sz))
+                              log-str (String. log-bytes java.nio.charset.StandardCharsets/UTF_8)]
+                          (throw (ex-info (str "Intel OpenCL kernel compilation failed:\n" log-str)
+                                          {:rc rc-build :log log-str :source full-src}))))
+                      ;; Extract compiled binary and persist to disk cache
+                      (let [bin-sz-slot (.allocate arena ValueLayout/JAVA_LONG)
+                            rc-sz (int (.invokeWithArguments clGetProgramInfo
+                                                             (into-array Object [p (int CL_PROGRAM_BINARY_SIZES)
+                                                                                 (long 8) bin-sz-slot MemorySegment/NULL])))
+                            bin-sz (if (zero? rc-sz) (.get bin-sz-slot ValueLayout/JAVA_LONG 0) 0)]
+                        (when (pos? bin-sz)
+                          (let [bin-seg (.allocate arena bin-sz 64)
+                                bin-ptr-slot (.allocate arena ValueLayout/ADDRESS)
+                                _ (.set bin-ptr-slot ValueLayout/ADDRESS 0 bin-seg)
+                                rc-bin (int (.invokeWithArguments clGetProgramInfo
+                                                                  (into-array Object [p (int CL_PROGRAM_BINARIES)
+                                                                                      (long 8) bin-ptr-slot MemorySegment/NULL])))]
+                            (when (zero? rc-bin)
+                              (let [bytes-arr (byte-array (int bin-sz))
+                                    _ (MemorySegment/copy bin-seg ValueLayout/JAVA_BYTE 0 bytes-arr 0 (int bin-sz))
+                                    tmp-bin (io/file cache-dir (str "tmp_intel_" mod-hash "_" (System/nanoTime) ".clbin"))]
+                                (Files/write (.toPath tmp-bin) bytes-arr (make-array java.nio.file.OpenOption 0))
+                                (Files/move (.toPath tmp-bin) (.toPath bin-file)
+                                            (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING])))))))
+                      p))
+                  fn-handles (into {}
+                                   (map (fn [{:keys [canonical-fn-name]}]
+                                          (let [fn-name-seg (.allocateFrom arena ^String canonical-fn-name)
+                                                k-handle ^MemorySegment (.invokeWithArguments clCreateKernel
+                                                                                              (into-array Object [prog fn-name-seg err-slot]))
+                                                rc-k (.get err-slot ValueLayout/JAVA_INT 0)]
+                                            (check-cl! rc-k (str "clCreateKernel(" canonical-fn-name ")"))
+                                            [canonical-fn-name k-handle]))
+                                        unique-rendered-kernels))
+                  mod-entry {:target :intel
+                             :hash mod-hash
+                             :bin-path (.getAbsolutePath bin-file)
+                             :program-handle prog
+                             :fn-handles fn-handles}]
+              (.put compiled-module-cache mod-hash mod-entry)
+              mod-entry))))))
+
 ;; -----------------------------------------------------------------------------
 ;; 5. UOp Graph Compilation & High-Throughput Execution
 ;; -----------------------------------------------------------------------------
 
 (defn init-uop-context!
-  "Initializes a UOp backend context for `:uop`, `:uop-cpu`, `:uop-rocm`, or `:uop-webgpu`."
+  "Initializes a UOp backend context for `:uop`, `:uop-cpu`, `:uop-rocm`, `:uop-intel`, or `:uop-webgpu`."
   ([target]
    (init-uop-context! target {}))
   ([target opts]
    (let [hip (when (contains? #{:uop :uop-rocm} target)
                (init-hip-bindings!))
+         opencl (when (or (contains? #{:uop-intel :intel :opencl} target)
+                          (and (= target :uop) (not (:available? hip))))
+                  (init-opencl-bindings!))
          uop-target (cond
                       (contains? #{:uop-webgpu :webgpu} target) :webgpu
                       (= target :uop-cpu) :cpu
+                      (contains? #{:uop-intel :intel :opencl} target)
+                      (if (:available? opencl)
+                        :intel
+                        (throw (ex-info "Requested :uop-intel backend, but Intel OpenCL GPU runtime is unavailable"
+                                        {:opencl opencl})))
                       (= target :uop-rocm) (if (:available? hip)
                                              :rocm
                                              (throw (ex-info "Requested :uop-rocm backend, but ROCm HIP/HIPRTC is unavailable"
                                                              {:hip hip})))
-                      (= target :uop) (if (:available? hip) :rocm :cpu)
+                      (= target :uop) (cond
+                                        (:available? hip) :rocm
+                                        (:available? opencl) :intel
+                                        :else :cpu)
                       :else :cpu)
          platform (case uop-target
                     :rocm (str "uop-rocm:" (:arch hip "gfx1100"))
+                    :intel (str "uop-intel:opencl:" (:arch opencl "xe2-lpg") ":" (:device-name opencl "Intel Arc Graphics"))
                     :webgpu "uop-webgpu:wgsl"
                     "uop-cpu:c99")
          ctx {:backend :uop
@@ -825,6 +1298,7 @@
               :uop-target uop-target
               :platform platform
               :hip hip
+              :opencl opencl
               :client nil
               :opts opts
               :destroy-fn destroy-buffer!}]
@@ -852,8 +1326,9 @@
                                          [(conj seen (:canonical-fn-name rk)) (conj acc rk)]))
                                      [#{} []])
                              second)
-         compiled-mod (if (= uop-target :rocm)
-                        (compile-rocm-module! ctx unique-kernels)
+         compiled-mod (case uop-target
+                        :rocm (compile-rocm-module! ctx unique-kernels)
+                        :intel (compile-intel-module! ctx unique-kernels)
                         (compile-cpu-module! unique-kernels))
          fn-handles (:fn-handles compiled-mod)
         ;; Pre-allocate intermediate stage buffers once per executable for zero-allocation step execution
@@ -887,19 +1362,44 @@
                                         [gx gy gz] (:global-size rk)
                                         [lx ly lz] (:local-size rk)
                                         fn-handle (get fn-handles (:canonical-fn-name rk))
-                                       ;; arg-vals holds the actual buffer pointers (void* / hipDeviceptr_t)
+                                       ;; arg-vals holds the actual buffer pointers (void* / hipDeviceptr_t / cl_mem)
                                         arg-vals-seg (.allocate exec-arena ValueLayout/ADDRESS n-args)
                                        ;; kernel-params holds pointers TO each entry in arg-vals-seg (for hipModuleLaunchKernel)
                                         kernel-params-seg (.allocate exec-arena ValueLayout/ADDRESS n-args)
-                                        launch-args (when (= uop-target :rocm)
+                                        cl-global-seg (when (= uop-target :intel)
+                                                        (let [seg (.allocate exec-arena ValueLayout/JAVA_LONG 3)]
+                                                          (.setAtIndex seg ValueLayout/JAVA_LONG 0 (* (long gx) (long lx)))
+                                                          (.setAtIndex seg ValueLayout/JAVA_LONG 1 (* (long gy) (long ly)))
+                                                          (.setAtIndex seg ValueLayout/JAVA_LONG 2 (* (long gz) (long lz)))
+                                                          seg))
+                                        cl-local-seg (when (= uop-target :intel)
+                                                       (let [seg (.allocate exec-arena ValueLayout/JAVA_LONG 3)]
+                                                         (.setAtIndex seg ValueLayout/JAVA_LONG 0 (long lx))
+                                                         (.setAtIndex seg ValueLayout/JAVA_LONG 1 (long ly))
+                                                         (.setAtIndex seg ValueLayout/JAVA_LONG 2 (long lz))
+                                                         seg))
+                                        launch-args (case uop-target
+                                                      :rocm
                                                       (object-array [fn-handle
                                                                      (int gx) (int gy) (int gz)
                                                                      (int lx) (int ly) (int lz)
                                                                      (int 0)
                                                                      MemorySegment/NULL
                                                                      kernel-params-seg
-                                                                     MemorySegment/NULL]))
-                                        cpu-launch-args (when (not= uop-target :rocm)
+                                                                     MemorySegment/NULL])
+                                                      :intel
+                                                      (let [cl (or (:opencl ctx) (init-opencl-bindings!))]
+                                                        (object-array [(:queue-handle cl)
+                                                                       fn-handle
+                                                                       (int 3)
+                                                                       MemorySegment/NULL
+                                                                       cl-global-seg
+                                                                       cl-local-seg
+                                                                       (int 0)
+                                                                       MemorySegment/NULL
+                                                                       MemorySegment/NULL]))
+                                                      nil)
+                                        cpu-launch-args (when (= uop-target :cpu)
                                                           (object-array [arg-vals-seg]))]
                                     (dotimes [i n-args]
                                       (.setAtIndex kernel-params-seg ValueLayout/ADDRESS (long i)
@@ -909,6 +1409,8 @@
                                            :slot-arr slot-arr
                                            :arg-vals-seg arg-vals-seg
                                            :kernel-params-seg kernel-params-seg
+                                           :cl-global-seg cl-global-seg
+                                           :cl-local-seg cl-local-seg
                                            :launch-args launch-args
                                            :cpu-launch-args cpu-launch-args)))
                                 rendered-kernels)]
@@ -986,7 +1488,8 @@
           (aset slot-ptrs (int slot) ^MemorySegment (:ptr b)))
 
         ;; 3. Dispatch all scheduled kernels sequentially
-        (if (= uop-target :rocm)
+        (case uop-target
+          :rocm
           (let [hip (or (:hip ctx) (init-hip-bindings!))
                 ^MethodHandle launch-mh (:hipModuleLaunchKernel hip)
                 ^MethodHandle sync-mh (:hipDeviceSynchronize hip)
@@ -1021,6 +1524,51 @@
               (let [rc-sync (int (.invokeWithArguments sync-mh empty-obj-arr))]
                 (when-not (zero? rc-sync)
                   (check-hip! rc-sync "hipDeviceSynchronize after enqueuing uop kernel graph")))))
+
+          :intel
+          (let [cl (or (:opencl ctx) (init-opencl-bindings!))
+                ^MethodHandle set-arg-mh (:clSetKernelArg cl)
+                ^MethodHandle enqueue-mh (:clEnqueueNDRangeKernel cl)
+                ^MethodHandle finish-mh (:clFinish cl)
+                cl-queue (:queue-handle cl)
+                sync-every? (boolean (System/getenv "UOP_SYNC_EVERY_KERNEL"))
+                pks (:prepared-kernels uop-exec)
+                n-pks (count pks)]
+            (dotimes [k-idx n-pks]
+              (let [pk (nth pks k-idx)
+                    ^ints slot-arr (:slot-arr pk)
+                    n-slots (alength slot-arr)
+                    ^MemorySegment arg-vals-seg (:arg-vals-seg pk)
+                    ^MemorySegment k-handle (:fn-handle pk)]
+                (dotimes [i n-slots]
+                  (let [slot (aget slot-arr i)
+                        ^MemorySegment ptr (aget slot-ptrs slot)]
+                    (when (nil? ptr)
+                      (throw (ex-info (format "UOp Intel kernel %d (%s) arg %d (slot %d) has NIL pointer in slot-ptrs!"
+                                              (int k-idx) (str (:canonical-fn-name pk)) (int i) (int slot))
+                                      {:kernel-idx k-idx :canonical-fn-name (:canonical-fn-name pk) :slot slot})))
+                    (.setAtIndex arg-vals-seg ValueLayout/ADDRESS (long i) ptr)
+                    (let [arg-slice (.asSlice arg-vals-seg (* i 8) 8)
+                          rc-arg (int (.invokeWithArguments set-arg-mh
+                                                            (into-array Object [k-handle (int i) (long 8) arg-slice])))]
+                      (when-not (zero? rc-arg)
+                        (check-cl! rc-arg (format "clSetKernelArg for kernel %d (%s) arg %d"
+                                                  k-idx (:canonical-fn-name pk) i))))))
+                (let [rc (int (.invokeWithArguments enqueue-mh ^"[Ljava.lang.Object;" (:launch-args pk)))]
+                  (when-not (zero? rc)
+                    (let [[gx gy gz] (:global-size pk)
+                          [lx ly lz] (:local-size pk)]
+                      (check-cl! rc (format "clEnqueueNDRangeKernel for kernel %d (%s) grid=[%d %d %d] block=[%d %d %d]"
+                                            k-idx (:canonical-fn-name pk) (int gx) (int gy) (int gz) (int lx) (int ly) (int lz))))))
+                (when sync-every?
+                  (let [rc-sync (int (.invokeWithArguments finish-mh (into-array Object [cl-queue])))]
+                    (when-not (zero? rc-sync)
+                      (check-cl! rc-sync (format "clFinish after kernel %d (%s)" k-idx (:canonical-fn-name pk))))))))
+            (when-not sync-every?
+              (let [rc-sync (int (.invokeWithArguments finish-mh (into-array Object [cl-queue])))]
+                (when-not (zero? rc-sync)
+                  (check-cl! rc-sync "clFinish after enqueuing uop Intel OpenCL kernel graph")))))
+
           ;; CPU execution
           (let [pks (:prepared-kernels uop-exec)
                 n-pks (count pks)]

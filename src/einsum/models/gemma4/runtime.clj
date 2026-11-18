@@ -531,7 +531,7 @@
                                    (or uop? (nil? prefill-exec) (> seq-len (cfg/max-safe-prefill-seq-len config)))
                                    (pos? target-chunk-sz))
                           (kernels/compile-gemma4-chunked-prefill-executable session seq-len target-chunk-sz)))
-         _ (when (and uop? (= (:uop-target ctx) :rocm))
+         _ (when (and uop? (contains? #{:rocm :intel} (:uop-target ctx)))
              (arena/with-device-arena [warmup-arena session-arena]
                (let [zero-pos (int-array 1)
                      pos-b (arena/device-buffer warmup-arena zero-pos [1] :i32)]
@@ -1016,6 +1016,8 @@
          step-exec (when vram-loop?
                      (kernels/compile-gemma4-kv-executable session max-seq-len))
          rocm? (= (:uop-target (:ctx session)) :rocm)
+         intel? (= (:uop-target (:ctx session)) :intel)
+         gpu-accel? (or rocm? intel?)
          weight-bytes (let [wm (:weights-mmap session)]
                         (cond
                           (seq (:shards wm))
@@ -1027,13 +1029,16 @@
                           :else 0))
          ;; Bound to a single [64] prefill tile when mapped weights exceed 10 GiB (e.g. E4B ~14.8 GB BF16,
          ;; 31B ~17.3 GB INT4) or num-layers > 35, keeping total VRAM safely inside 24 GiB;
-         ;; smaller models like E2B (~4.2 GB, 35 layers) pre-compile [64 32 16].
+         ;; smaller models like E2B (~4.2 GB, 35 layers) pre-compile [64 32 16] on ROCm and [32 16] on Intel Arc iGPU.
          large-model? (or (> (long weight-bytes) (* 10 1024 1024 1024))
                           (> (long (or (:num-layers (:config session)) 35)) 35))
          delta-chunk-sizes (when (not vram-loop?)
                              (->> (or (:delta-chunk-sizes opts)
-                                      (when rocm?
-                                        (if large-model? [64] [64 32 16])))
+                                      (when gpu-accel?
+                                        (cond
+                                          large-model? [64]
+                                          intel? [32 16]
+                                          :else [64 32 16])))
                                   (filter #(and (> (long %) 1) (< (long %) max-seq-len)))
                                   (sort >)
                                   vec))

@@ -16,7 +16,7 @@
 ;; -----------------------------------------------------------------------------
 
 (defn init-backend!
-  "Initializes UOp backend (:uop-cpu, :uop-rocm, :uop) or pure-JVM interpreter (:interpreter, :interp).
+  "Initializes UOp backend (:uop-cpu, :uop-rocm, :uop-intel, :uop) or pure-JVM interpreter (:interpreter, :interp).
    Accepts optional `opts` map. Sets and returns the thread-root default context *default-context*."
   ([] (init-backend! :uop-cpu {}))
   ([target] (init-backend! target {}))
@@ -29,7 +29,7 @@
                 :client nil
                 :destroy-fn (fn [_ _] nil)}
 
-               (contains? #{:uop :uop-cpu :uop-rocm} target)
+               (contains? #{:uop :uop-cpu :uop-rocm :uop-intel :intel :opencl} target)
                (uop-rt/init-uop-context! target opts)
 
                :else
@@ -53,6 +53,11 @@
   "Initializes and returns a default UOp ROCm backend context."
   ([] (init-rocm! {}))
   ([opts] (init-backend! :uop-rocm opts)))
+
+(defn init-intel!
+  "Initializes and returns a default UOp Intel OpenCL GPU backend context."
+  ([] (init-intel! {}))
+  ([opts] (init-backend! :uop-intel opts)))
 
 (defn init-uop!
   "Initializes and returns a native UOp backend context."
@@ -79,7 +84,7 @@
         :client nil
         :destroy-fn (fn [_ _] nil)}
 
-       (contains? #{:uop :uop-cpu :uop-rocm} target)
+       (contains? #{:uop :uop-cpu :uop-rocm :uop-intel :intel :opencl} target)
        (uop-rt/init-uop-context! target (assoc opts :quiet? true))
 
        :else

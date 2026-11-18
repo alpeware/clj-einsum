@@ -232,3 +232,23 @@
       (is (integer? argmax1))
       (is (integer? argmax2))
       (is (= argmax1 argmax2)))))
+
+(deftest test-uop-intel-gemma4-e2b-bf16-kv-step-and-chunked-prefill-parity
+  (testing "Gemma 4 E2B BF16 KV-step and chunked prefill compile and execute on :uop-intel with exact argmax parity against :uop-cpu"
+    (let [max-seq 8
+          cfg (assoc (make-compact-e2b-config max-seq) :weight-dtype :bf16)
+          invars (kernels/build-gemma4-kv-invars cfg max-seq)
+          step-inputs (allocate-dummy-invars invars {:x (int-array [5]) :pos (int-array [2])})
+          exec-step (requiring-resolve 'einsum.models.gemma4.runtime/execute-step-executable)
+          vocab-sz (:vocab-size cfg)
+          cpu-ctx (ein/init-backend! :uop-cpu {:quiet? true})
+          cpu-exec (kernels/compile-gemma4-kv-executable {:ctx cpu-ctx :config cfg :opts {:quiet true}} max-seq)
+          cpu-outs (exec-step cpu-ctx cpu-exec step-inputs 3)
+          cpu-logits (ein/to-host-slice (first cpu-outs) 0 vocab-sz vocab-sz)
+          intel-ctx (ein/init-backend! :uop-intel {:quiet? true})
+          intel-exec (kernels/compile-gemma4-kv-executable {:ctx intel-ctx :config cfg :opts {:quiet true}} max-seq)
+          intel-outs (exec-step intel-ctx intel-exec step-inputs 3)
+          intel-logits (ein/to-host-slice (first intel-outs) 0 vocab-sz vocab-sz)]
+      (is (= :intel (:uop-target intel-ctx)))
+      (is (= vocab-sz (alength ^floats intel-logits)))
+      (is (= (rt/argmax-host cpu-logits) (rt/argmax-host intel-logits))))))

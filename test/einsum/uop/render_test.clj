@@ -16,7 +16,7 @@
             [einsum.uop.schedule :as schedule]))
 
 (deftest test-opt-and-render-c99-and-hip-kernels
-  (testing "OptOps scheduler and C99/HIP renderer emit syntactically valid C99 and HIP C++ kernel sources"
+  (testing "OptOps scheduler and C99/HIP/Intel OpenCL renderer emit syntactically valid C99, HIP C++, and OpenCL C kernel sources"
     (let [invars [[:A [:tensor [4 16] :f32]]
                   [:B [:tensor [16 8] :f32]]]
           ast [:= [:C :i :j] [:A :i :k] [:B :k :j]]
@@ -24,8 +24,10 @@
           sched (schedule/schedule-graph uop-graph)
           k0 (first (:kernels sched))
           opt-k0 (opt/optimize-kernel k0 {:target :rocm})
+          opt-intel-k0 (opt/optimize-kernel k0 {:target :intel})
           c99-prog (render/render-kernel opt-k0 {:target :cpu})
-          hip-prog (render/render-kernel opt-k0 {:target :rocm})]
+          hip-prog (render/render-kernel opt-k0 {:target :rocm})
+          intel-prog (render/render-kernel opt-intel-k0 {:target :intel})]
       (is (string? (:source c99-prog)))
       (is (str/includes? (:source c99-prog) "void "))
       (is (str/includes? (:source c99-prog) "for (int "))
@@ -34,7 +36,40 @@
       (is (str/includes? (:source hip-prog) "blockIdx.x"))
       (is (str/includes? (:source hip-prog) "threadIdx.x"))
       (is (vector? (:global-size hip-prog)))
-      (is (vector? (:local-size hip-prog))))))
+      (is (vector? (:local-size hip-prog)))
+      (is (= :intel (:target intel-prog)))
+      (is (string? (:source intel-prog)))
+      (is (str/includes? (:source intel-prog) "__kernel void "))
+      (is (str/includes? (:source intel-prog) "__global float* restrict buf_0"))
+      (is (str/includes? (:source intel-prog) "get_group_id(0)"))
+      (is (str/includes? (:source intel-prog) "get_local_id(0)"))
+      (is (not (str/includes? (:source intel-prog) "__builtin_amdgcn_wmma")))
+      (is (vector? (:global-size intel-prog)))
+      (is (vector? (:local-size intel-prog))))))
+
+(defspec prop-render-intel-opencl-kernel-invariants
+  35
+  (prop/for-all [m (gen/choose 1 16)
+                 k (gen/choose 1 64)
+                 n (gen/choose 1 16)
+                 dt (gen/elements [:f32 :bf16])]
+                (let [invars [[:A [:tensor [m k] dt]]
+                              [:B [:tensor [k n] dt]]]
+                      ast [:= [:C :i :j] [:A :i :k] [:B :k :j]]
+                      uop-graph (uop-lower/ast->uop-graph "mm_intel_prop" invars ast [:C])
+                      sched (schedule/schedule-graph uop-graph)
+                      k0 (first (:kernels sched))
+                      opt-k0 (opt/optimize-kernel k0 {:target :intel})
+                      intel-prog (render/render-kernel opt-k0 {:target :intel})
+                      src (:source intel-prog)]
+                  (and (= :intel (:target intel-prog))
+                       (string? src)
+                       (str/includes? src "__kernel void ")
+                       (str/includes? src "__global ")
+                       (not (str/includes? src "extern \"C\" __global__"))
+                       (not (str/includes? src "__builtin_amdgcn_wmma"))
+                       (= 3 (count (:global-size intel-prog)))
+                       (= 3 (count (:local-size intel-prog)))))))
 
 (defspec prop-opt-preserves-rangeified-kernel-semantics
   40
