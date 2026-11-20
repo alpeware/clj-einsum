@@ -1335,7 +1335,15 @@
          grid-blocks (if has-group?
                        (max 1 (long (quot (+ (long out-size) local-rows -1) local-rows)))
                        (max 1 (long (quot (+ (long out-size) local-threads -1) local-threads))))
-         global-sz [grid-blocks 1 1]
+         ;; Core WebGPU 1.0 limit: maxComputeWorkgroupsPerDimension = 65535.
+         ;; When grid-blocks > 65535, fold across 2D grid (gx <= 65535, gy = ceil(grid-blocks / gx))
+         ;; and reconstruct linear workgroup id `wg_id = gidx0 + gidx1 * gx`.
+         max-wg-dim 65535
+         grid-x (if (> grid-blocks max-wg-dim) max-wg-dim grid-blocks)
+         grid-y (if (> grid-blocks max-wg-dim)
+                  (long (quot (+ grid-blocks max-wg-dim -1) max-wg-dim))
+                  1)
+         global-sz [grid-x grid-y 1]
          lds-size (* local-rows group-sz)
          sb (StringBuilder.)
          var-names (java.util.HashMap.)
@@ -1363,8 +1371,12 @@
        (.append sb "\n"))
 
      ;; 3. Storage buffer bindings: @group(0) @binding(i) var<storage, read_write>
+     ;; Output BF16 buffer (binding 0) uses array<atomic<u32>> so adjacent threads
+     ;; can pack two 16-bit BF16 lanes into a shared u32 word race-free.
      (doseq [[idx {:keys [dtype]}] (map-indexed vector slot-infos)]
-       (let [st-type (dtype->wgsl-storage-type dtype)]
+       (let [st-type (if (and (zero? (long idx)) (= dtype :bf16))
+                       "atomic<u32>"
+                       (dtype->wgsl-storage-type dtype))]
          (.append sb (format "@group(0) @binding(%d) var<storage, read_write> data_%d: array<%s>;\n"
                              (long idx) (long idx) st-type))))
 
@@ -1384,21 +1396,26 @@
        (.append sb "  let lidx2: i32 = i32(lidx_vec.z);\n"))
 
      ;; 6. Bind output element index `gidx` and coordinate ranges
-     (if has-group?
-       (if (> local-rows 1)
+     (let [wg-id-expr (if (> grid-y 1)
+                        (format "(gidx0 + gidx1 * %d)" grid-x)
+                        "gidx0")]
+       (if has-group?
+         (if (> local-rows 1)
+           (do
+             (.append sb (format "  let wg_id: i32 = %s;\n" wg-id-expr))
+             (.append sb (format "  if ((wg_id * %d) >= %d) { return; }\n" local-rows (long out-size)))
+             (.append sb (format "  let gidx: i32 = wg_id * %d + lidx1;\n" local-rows))
+             (.append sb (format "  let valid_gidx: bool = (gidx < %d);\n" (long out-size)))
+             (.append sb (format "  let lds_offset: i32 = lidx1 * %d;\n" group-sz)))
+           (do
+             (.append sb (format "  let gidx: i32 = %s;\n" wg-id-expr))
+             (.append sb (format "  if (gidx >= %d) { return; }\n" (long out-size)))
+             (.append sb "  let valid_gidx: bool = true;\n")
+             (.append sb "  let lds_offset: i32 = 0;\n")))
          (do
-           (.append sb (format "  if ((gidx0 * %d) >= %d) { return; }\n" local-rows (long out-size)))
-           (.append sb (format "  let gidx: i32 = gidx0 * %d + lidx1;\n" local-rows))
-           (.append sb (format "  let valid_gidx: bool = (gidx < %d);\n" (long out-size)))
-           (.append sb (format "  let lds_offset: i32 = lidx1 * %d;\n" group-sz)))
-         (do
-           (.append sb "  let gidx: i32 = gidx0;\n")
-           (.append sb (format "  if (gidx >= %d) { return; }\n" (long out-size)))
-           (.append sb "  let valid_gidx: bool = true;\n")
-           (.append sb "  let lds_offset: i32 = 0;\n")))
-       (do
-         (.append sb (format "  let gidx: i32 = gidx0 * %d + lidx0;\n" local-threads))
-         (.append sb (format "  if (gidx >= %d) { return; }\n" (long out-size)))))
+           (.append sb (format "  let wg_id: i32 = %s;\n" wg-id-expr))
+           (.append sb (format "  let gidx: i32 = wg_id * %d + lidx0;\n" local-threads))
+           (.append sb (format "  if (gidx >= %d) { return; }\n" (long out-size))))))
 
      (let [strides (rangeify/row-major-strides out-shape)]
        (doseq [[idx [r dim stride]] (map-indexed vector (map vector out-ranges out-shape strides))]
@@ -1531,7 +1548,7 @@
                                                     (and (= in-dt :bf16) (= out-dt :f32))
                                                     e0
                                                     (and (= in-dt :f32) (= out-dt :bf16))
-                                                    (format "f32_to_bf16(%s)" e0)
+                                                    (format "bf16_to_f32(f32_to_bf16(%s))" e0)
                                                     :else
                                                     (format "%s(%s)" target-w e0)))
                                       :uop/add (format "(%s + %s)" e0 e1)
@@ -1577,8 +1594,17 @@
          (when has-group?
            (.append sb "  if (lidx0 == 0 && valid_gidx) {\n"))
          (cond
-           (and (= out-dtype :bf16) (= (:dtype val-expr) :f32))
-           (.append sb (format "%sdata_0[u32(%s)] = f32_to_bf16(%s);\n" store-indent out-idx-var final-val-var))
+           (= out-dtype :bf16)
+           (do
+             (.append sb (format "%slet _bf16_widx: u32 = u32(%s) >> 1u;\n" store-indent out-idx-var))
+             (.append sb (format "%slet _bf16_shift: u32 = (u32(%s) & 1u) * 16u;\n" store-indent out-idx-var))
+             (.append sb (format "%slet _bf16_mask: u32 = ~(0xFFFFu << _bf16_shift);\n" store-indent))
+             (.append sb (format "%slet _bf16_bits: u32 = (f32_to_bf16(%s) & 0xFFFFu) << _bf16_shift;\n" store-indent final-val-var))
+             (.append sb (format "%sloop {\n" store-indent))
+             (.append sb (format "%s  let _bf16_old: u32 = atomicLoad(&data_0[_bf16_widx]);\n" store-indent))
+             (.append sb (format "%s  let _bf16_new: u32 = (_bf16_old & _bf16_mask) | _bf16_bits;\n" store-indent))
+             (.append sb (format "%s  if (atomicCompareExchangeWeak(&data_0[_bf16_widx], _bf16_old, _bf16_new).exchanged) { break; }\n" store-indent))
+             (.append sb (format "%s}\n" store-indent)))
 
            (and (= out-st-type "u32") (not= (dtype->wgsl-type (:dtype val-expr)) "u32"))
            (.append sb (format "%sdata_0[u32(%s)] = u32(%s);\n" store-indent out-idx-var final-val-var))

@@ -751,7 +751,8 @@
      ;; 2. Gemma 4 Per-Layer Embedding (PLE) generation at p=q-len
      (when has-ple?
        [:block {:name :ple_generation}
-        [:gather [:raw_pl_tok :b :p :total_pl_dim] [:embed_tokens_per_layer :v :total_pl_dim] [:x :b :p]]
+        (when-not (:external-ple-lookup? config)
+          [:gather [:raw_pl_tok :b :p :total_pl_dim] [:embed_tokens_per_layer :v :total_pl_dim] [:x :b :p]])
         [:= [:pl_tok_scaled :b :p :total_pl_dim] {:scale 16.0} [:raw_pl_tok :b :p :total_pl_dim]]
         [:= [:pl_context_raw :b :p :total_pl_dim] [[:h 0] :b :p :d] [:per_layer_model_projection :total_pl_dim :d]]
         [:reshape [:pl_tok_4d :b :p :l :pld] [:pl_tok_scaled :b :p :total_pl_dim] {:shape [1 q-len num-layers pl-dim]}]

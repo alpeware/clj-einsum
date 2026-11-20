@@ -32,9 +32,13 @@
                    [[:pos [:tensor [1] :i32]]])
                  [[:embed_tokens [:tensor [vocab-size hidden-dim] norm-dtype]]]
                  (when has-ple?
-                   [[:embed_tokens_per_layer [:tensor [vocab-size total-pl-dim] norm-dtype]]
-                    [:per_layer_model_projection [:tensor [total-pl-dim hidden-dim] norm-dtype]]
-                    [:per_layer_projection_norm [:tensor [pl-dim] norm-dtype]]])
+                   (if (:external-ple-lookup? config)
+                     [[:raw_pl_tok [:tensor [1 (long (or (:q-len config) (:chunk-size config) max-seq-len)) total-pl-dim] norm-dtype]]
+                      [:per_layer_model_projection [:tensor [total-pl-dim hidden-dim] norm-dtype]]
+                      [:per_layer_projection_norm [:tensor [pl-dim] norm-dtype]]]
+                     [[:embed_tokens_per_layer [:tensor [vocab-size total-pl-dim] norm-dtype]]
+                      [:per_layer_model_projection [:tensor [total-pl-dim hidden-dim] norm-dtype]]
+                      [:per_layer_projection_norm [:tensor [pl-dim] norm-dtype]]]))
                  (mapcat (fn [i]
                            (let [cfg (when (seq layer-configs) (nth layer-configs i nil))
                                  is-global? (if cfg (:is-global? cfg) (gemma-logic/layer-is-global? (:layer-types config) i))
@@ -175,7 +179,7 @@
                                  [(keyword (str "v_cache_in_" i)) [:tensor [1 seq-l n-kv h-dim] norm-dtype]]])))
                           (range num-unshared))
         q-len (long (or (:q-len config) (:chunk-size config) 1))
-        weight-invars (subvec (build-tensor-logic-invars (assoc config :last-token-only? true) max-seq-len) 2)]
+        weight-invars (subvec (build-tensor-logic-invars (assoc config :last-token-only? true :q-len q-len) max-seq-len) 2)]
     (vec (concat [[:x [:tensor [1 q-len] :i32]]
                   [:pos [:tensor [1] :i32]]]
                  kv-invars

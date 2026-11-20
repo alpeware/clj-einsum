@@ -144,3 +144,42 @@
                   (and (= expected-hdr hdr-str)
                        (= (seq bs-pos) (seq bs-neg))
                        (= (cas/primitive-array-cid f-pos) (cas/primitive-array-cid f-neg))))))
+
+;; -----------------------------------------------------------------------------
+;; 5. Generative Property: WebGPU 2D Grid Folding (maxComputeWorkgroupsPerDimension = 65535)
+;; -----------------------------------------------------------------------------
+
+(defspec prop-wgsl-render-grid-2d-folding
+  20
+  (prop/for-all [blocks (gen/choose 65536 200000)]
+                (let [n (* blocks 256)
+                      p0 (uop/uop-param 0 :f32 [n])
+                      p1 (uop/uop-param 1 :f32 [n])
+                      expr (uop/uop-alu :uop/add p0 p1)
+                      wgsl-prog (render/render-wgsl expr {:out-slot 2 :name "large_grid"})
+                      [gx gy gz] (:global-size wgsl-prog)
+                      src (:source wgsl-prog)]
+                  (and (<= gx 65535)
+                       (<= gy 65535)
+                       (= 1 gz)
+                       (> gy 1)
+                       (>= (* gx gy) blocks)
+                       (str/includes? src "let gidx1: i32 = i32(gidx_vec.y);")
+                       (str/includes? src "let wg_id: i32 = (gidx0 + gidx1 * 65535);")))))
+
+;; -----------------------------------------------------------------------------
+;; 6. Generative Property: Packed BF16 Output Stores Use atomic<u32> CAS & Valid SSA Types
+;; -----------------------------------------------------------------------------
+
+(defspec prop-wgsl-render-bf16-packed-atomic-store
+  20
+  (prop/for-all [n (gen/choose 4 128)]
+                (let [p0 (uop/uop-param 0 :f32 [n])
+                      cast-bf16 (uop/uop-cast p0 :bf16)
+                      wgsl-prog (render/render-wgsl cast-bf16 {:out-slot 1 :name "bf16_store"})
+                      src (:source wgsl-prog)]
+                  (and (= :webgpu (:target wgsl-prog))
+                       (str/includes? src "@group(0) @binding(0) var<storage, read_write> data_0: array<atomic<u32>>;")
+                       (str/includes? src "bf16_to_f32(f32_to_bf16(")
+                       (str/includes? src "atomicCompareExchangeWeak(&data_0[")
+                       (not (re-find #"let v_\d+: f32 = f32_to_bf16\(" src))))))
