@@ -1,15 +1,19 @@
 (ns einsum.models.kokoro
-  "Kokoro-82M TTS Inference Modules for `clj-einsum` (`:uop-cpu` & `:uop-webgpu`, M2).
+  "Kokoro-82M TTS Inference Engine for `clj-einsum` (`:uop-cpu` & `:uop-webgpu`, M2–M4).
 
-   Implements the core StyleTTS2 + iSTFTNet building blocks with exact PyTorch parity:
+   Implements the full 459-tensor Kokoro-82M v1.0 StyleTTS2 + iSTFTNet pipeline with
+   exact PyTorch `KModel` parity:
    - `fold-weight-norm`: folds PyTorch `weight_norm` (`g * v / ||v||_2`) into static weights
    - `adain1d-ast`: StyleTTS2 `AdaIN1d` (`InstanceNorm1d` over time axis + `(1 + gamma) * norm(x) + beta`)
-   - `run-bilstm!`: batched input projection + single compiled LSTM cell step (`[i, f, g, o]` gate order)
+   - `run-bilstm!`: batched input projection + compiled LSTM cell step (`[i, f, g, o]` gate order)
    - `sine-gen`: hn-NSF harmonic excitation from F0 pitch contour
    - `run-custom-istft!`: Kokoro `CustomSTFT` inverse (`n_fft=20, hop_length=5`) via `:conv-transpose1d`
      with precomputed `[22, 1, 20]` Hann-windowed DFT basis + squared-Hann overlap-add normalization
-   - `pcm-f32->wav-bytes`: 24 kHz 16-bit PCM RIFF/WAVE encoder."
+   - `pcm-f32->wav-bytes`: 24 kHz 16-bit PCM RIFF/WAVE encoder
+   - Full M4b end-to-end graph: CustomALBERT -> ProsodyPredictor -> TextEncoder -> Decoder/iSTFTNet
+   - High-level API: `load-kokoro-weights!`, `load-voice-pack!`, `synthesize-speech!`."
   (:require [einsum.core :as ein]
+            [einsum.models.kokoro-phonemizer :as phonemizer]
             [einsum.runtime.safetensors :as st]
             [einsum.uop.lower :as uop-lower]
             [einsum.uop.opt :as opt]
@@ -423,3 +427,1079 @@
                    :grid (:grid wgsl)
                    :source-bytes (count (.getBytes ^String (:source wgsl) "UTF-8"))
                    :source (:source wgsl)}])))}))
+
+;; ---------------------------------------------------------------------------
+;; 8. M4b: Full 459-Tensor Kokoro-82M End-to-End Inference Graph (:uop-cpu)
+;; ---------------------------------------------------------------------------
+
+(defn- w-data
+  ^floats [weights ^String k]
+  (let [entry (get weights k)]
+    (when-not entry
+      (throw (ex-info (str "Missing Kokoro weight tensor: " k) {:key k})))
+    (:data entry)))
+
+(defn- get-cached-kernel!
+  [ctx cache cache-key name-str ast spec]
+  (if-let [k (get @cache cache-key)]
+    k
+    (let [k (ein/compile-kernel ctx name-str ast spec)]
+      (swap! cache assoc cache-key k)
+      k)))
+
+(defn- close-kernel-cache!
+  [cache]
+  (doseq [k (vals @cache)]
+    (try (.close ^java.lang.AutoCloseable k) (catch Exception _ nil)))
+  (reset! cache {}))
+
+(defn- run-conv1d!
+  ^floats [ctx cache ^floats x c-in t-in ^floats w c-out k ^floats b
+           {:keys [stride padding dilation groups]
+            :or {stride 1 padding 0 dilation 1 groups 1}}]
+  (let [c-in (long c-in)
+        t-in (long t-in)
+        c-out (long c-out)
+        k (long k)
+        stride (long stride)
+        padding (long padding)
+        dilation (long dilation)
+        groups (long groups)
+        c-in-g (quot c-in groups)
+        t-out (inc (quot (- (+ t-in (* 2 padding)) (* dilation (dec k)) 1) stride))
+        has-bias? (some? b)
+        cache-key [:conv1d c-in t-in c-out c-in-g k stride padding dilation groups has-bias?]
+        ast (if has-bias?
+              [:steps [:conv1d [:Y :b :co :to] [:X :b :ci :ti] [:W :co :cig :k] [:B :co]
+                       {:stride stride :padding padding :dilation dilation :groups groups}]]
+              [:steps [:conv1d [:Y :b :co :to] [:X :b :ci :ti] [:W :co :cig :k]
+                       {:stride stride :padding padding :dilation dilation :groups groups}]])
+        in-spec (if has-bias?
+                  [[:X [:tensor [1 c-in t-in] :f32]]
+                   [:W [:tensor [c-out c-in-g k] :f32]]
+                   [:B [:tensor [c-out] :f32]]]
+                  [[:X [:tensor [1 c-in t-in] :f32]]
+                   [:W [:tensor [c-out c-in-g k] :f32]]])
+        kern (get-cached-kernel! ctx cache cache-key
+                                 (str "k_c1d_" c-in "_" c-out "_" k "_" t-in "_" stride "_" dilation "_" groups)
+                                 ast {:in in-spec :out [:Y]})
+        out-n (* c-out t-out)
+        args (if has-bias? [x w b] [x w])]
+    (ein/to-host-slice (kern args) 0 out-n out-n)))
+
+(defn- run-conv-transpose1d!
+  ^floats [ctx cache ^floats x c-in t-in ^floats w c-out k ^floats b
+           {:keys [stride padding output-padding dilation groups]
+            :or {stride 1 padding 0 output-padding 0 dilation 1 groups 1}}]
+  (let [c-in (long c-in)
+        t-in (long t-in)
+        c-out (long c-out)
+        k (long k)
+        stride (long stride)
+        padding (long padding)
+        out-pad (long output-padding)
+        dilation (long dilation)
+        groups (long groups)
+        c-out-g (quot c-out groups)
+        t-out (+ (* (dec t-in) stride) (- (* 2 padding)) (* dilation (dec k)) out-pad 1)
+        has-bias? (some? b)
+        cache-key [:convt1d c-in t-in c-out c-out-g k stride padding out-pad dilation groups has-bias?]
+        ast (if has-bias?
+              [:steps [:conv-transpose1d [:Y :b :co :to] [:X :b :ci :ti] [:W :ci :cog :k] [:B :co]
+                       {:stride stride :padding padding :output-padding out-pad :dilation dilation :groups groups}]]
+              [:steps [:conv-transpose1d [:Y :b :co :to] [:X :b :ci :ti] [:W :ci :cog :k]
+                       {:stride stride :padding padding :output-padding out-pad :dilation dilation :groups groups}]])
+        in-spec (if has-bias?
+                  [[:X [:tensor [1 c-in t-in] :f32]]
+                   [:W [:tensor [c-in c-out-g k] :f32]]
+                   [:B [:tensor [c-out] :f32]]]
+                  [[:X [:tensor [1 c-in t-in] :f32]]
+                   [:W [:tensor [c-in c-out-g k] :f32]]])
+        kern (get-cached-kernel! ctx cache cache-key
+                                 (str "k_ct1d_" c-in "_" c-out "_" k "_" t-in "_" stride "_" groups)
+                                 ast {:in in-spec :out [:Y]})
+        out-n (* c-out t-out)
+        args (if has-bias? [x w b] [x w])]
+    (ein/to-host-slice (kern args) 0 out-n out-n)))
+
+(defn- run-linear!
+  "Batched linear projection `Y[t, o] = sum_i X[t, i] * W[o, i] + B[o]` on `:uop-cpu`."
+  ^floats [ctx cache ^floats x t in-dim ^floats w out-dim ^floats b]
+  (let [t (long t)
+        in-dim (long in-dim)
+        out-dim (long out-dim)
+        cache-key [:linear t in-dim out-dim]
+        ast [:block {:name :linear}
+             [:= [:P :t :o] [:X :t :i] [:W :o :i]]
+             [:= [:Y :t :o] [:P :t :o]]
+             [:= [:Y :t :o] [:B :o]]]
+        in-spec [[:X [:tensor [t in-dim] :f32]]
+                 [:W [:tensor [out-dim in-dim] :f32]]
+                 [:B [:tensor [out-dim] :f32]]]
+        kern (get-cached-kernel! ctx cache cache-key
+                                 (str "k_lin_" t "_" in-dim "_" out-dim)
+                                 ast {:in in-spec :out [:Y]})
+        out-n (* t out-dim)]
+    (ein/to-host-slice (kern [x w b]) 0 out-n out-n)))
+
+(defn- run-linear-1d
+  "Single-vector linear `Y[o] = sum_i X[i] * W[o, i] + B[o]` (used for style `fc` projections)."
+  ^floats [^floats x in-dim ^floats w out-dim ^floats b]
+  (let [in-dim (long in-dim)
+        out-dim (long out-dim)
+        out (float-array out-dim)]
+    (dotimes [o out-dim]
+      (let [base (* o in-dim)]
+        (loop [i 0 acc (double (aget b o))]
+          (if (>= i in-dim)
+            (aset out o (float acc))
+            (recur (inc i) (+ acc (* (double (aget x i)) (double (aget w (+ base i))))))))))
+    out))
+
+(defn- run-lstm-dir-cached!
+  ^floats [ctx cache t in-dim h ^floats x ^floats w-ih ^floats w-hh ^floats b-ih ^floats b-hh reverse?]
+  (let [t (long t)
+        in-dim (long in-dim)
+        h (long h)
+        h4 (* 4 h)
+        bias-sum (add-bias-pair b-ih b-hh)
+        k-proj (get-cached-kernel! ctx cache [:lstm-proj t in-dim h4]
+                                   (str "k_lproj_" t "_" in-dim "_" h4)
+                                   (lstm-proj-ast)
+                                   {:in [[:X [:tensor [t in-dim] :f32]]
+                                         [:W_ih [:tensor [h4 in-dim] :f32]]
+                                         [:B [:tensor [h4] :f32]]]
+                                    :out [:P_out]})
+        k-cell (get-cached-kernel! ctx cache [:lstm-cell h]
+                                   (str "k_lcell_" h)
+                                   (lstm-cell-step-ast h)
+                                   {:in [[:Pre_t [:tensor [h4] :f32]]
+                                         [:H_prev [:tensor [h] :f32]]
+                                         [:C_prev [:tensor [h] :f32]]
+                                         [:W_hh [:tensor [h4 h] :f32]]]
+                                    :out [:H_new :C_new]})
+        pre-all (ein/to-host-slice (k-proj [x w-ih bias-sum]) 0 (* t h4) (* t h4))
+        out (float-array (* t h))
+        steps (if reverse? (range (dec t) -1 -1) (range t))]
+    (loop [rem-steps steps
+           h-cur (float-array h)
+           c-cur (float-array h)]
+      (if (empty? rem-steps)
+        out
+        (let [step (long (first rem-steps))
+              pre-t (float-array h4)
+              _ (System/arraycopy pre-all (* step h4) pre-t 0 h4)
+              res (k-cell [pre-t h-cur c-cur w-hh])
+              h-buf (if (vector? res) (first res) (:H_new res))
+              c-buf (if (vector? res) (second res) (:C_new res))
+              h-next (ein/to-host-slice h-buf 0 h h)
+              c-next (ein/to-host-slice c-buf 0 h h)]
+          (System/arraycopy h-next 0 out (* step h) h)
+          (recur (rest rem-steps) h-next c-next))))))
+
+(defn- run-bilstm-by-prefix!
+  ^floats [ctx cache weights ^String prefix t in-dim h ^floats x]
+  (let [t (long t)
+        h (long h)
+        fwd (run-lstm-dir-cached! ctx cache t in-dim h x
+                                  (w-data weights (str prefix ".weight_ih_l0"))
+                                  (w-data weights (str prefix ".weight_hh_l0"))
+                                  (w-data weights (str prefix ".bias_ih_l0"))
+                                  (w-data weights (str prefix ".bias_hh_l0"))
+                                  false)
+        bwd (run-lstm-dir-cached! ctx cache t in-dim h x
+                                  (w-data weights (str prefix ".weight_ih_l0_reverse"))
+                                  (w-data weights (str prefix ".weight_hh_l0_reverse"))
+                                  (w-data weights (str prefix ".bias_ih_l0_reverse"))
+                                  (w-data weights (str prefix ".bias_hh_l0_reverse"))
+                                  true)
+        out (float-array (* t 2 h))]
+    (dotimes [ti t]
+      (System/arraycopy fwd (* ti h) out (* ti 2 h) h)
+      (System/arraycopy bwd (* ti h) out (+ (* ti 2 h) h) h))
+    out))
+
+;; Pure float-array tensor helpers
+
+(defn- transpose-2d
+  "Transposes a flat `[R, C]` float-array to `[C, R]`."
+  ^floats [^floats x r c]
+  (let [r (long r)
+        c (long c)
+        out (float-array (* r c))]
+    (dotimes [ri r]
+      (let [r-base (* ri c)]
+        (dotimes [ci c]
+          (aset out (+ (* ci r) ri) (aget x (+ r-base ci))))))
+    out))
+
+(defn- add-arrays
+  ^floats [^floats a ^floats b]
+  (let [n (alength a)
+        out (float-array n)]
+    (dotimes [i n]
+      (aset out i (float (+ (double (aget a i)) (double (aget b i))))))
+    out))
+
+(defn- layer-norm-last-axis
+  "LayerNorm over the last axis `D` of `[N, D]` with optional `gamma`, `beta`, and `eps`."
+  ^floats [^floats x n d ^floats gamma ^floats beta eps]
+  (let [n (long n)
+        d (long d)
+        eps (double eps)
+        out (float-array (* n d))]
+    (dotimes [i n]
+      (let [base (* i d)
+            mean (/ (loop [j 0 s 0.0]
+                      (if (>= j d) s (recur (inc j) (+ s (double (aget x (+ base j)))))))
+                    (double d))
+            var (/ (loop [j 0 s 0.0]
+                     (if (>= j d)
+                       s
+                       (let [diff (- (double (aget x (+ base j))) mean)]
+                         (recur (inc j) (+ s (* diff diff))))))
+                   (double d))
+            inv-std (/ 1.0 (Math/sqrt (+ var eps)))]
+        (dotimes [j d]
+          (let [normed (* (- (double (aget x (+ base j))) mean) inv-std)
+                v (if gamma
+                    (+ (* (double (aget gamma j)) normed) (double (aget beta j)))
+                    normed)]
+            (aset out (+ base j) (float v))))))
+    out))
+
+(defn- channel-layer-norm
+  "Kokoro `modules.LayerNorm`: LayerNorm across `C` channels at each timestep `t` for `[C, T]`."
+  ^floats [^floats x c t ^floats gamma ^floats beta eps]
+  (let [c (long c)
+        t (long t)
+        eps (double eps)
+        out (float-array (* c t))]
+    (dotimes [ti t]
+      (let [mean (/ (loop [ci 0 s 0.0]
+                      (if (>= ci c) s (recur (inc ci) (+ s (double (aget x (+ (* ci t) ti)))))))
+                    (double c))
+            var (/ (loop [ci 0 s 0.0]
+                     (if (>= ci c)
+                       s
+                       (let [diff (- (double (aget x (+ (* ci t) ti))) mean)]
+                         (recur (inc ci) (+ s (* diff diff))))))
+                   (double c))
+            inv-std (/ 1.0 (Math/sqrt (+ var eps)))]
+        (dotimes [ci c]
+          (let [idx (+ (* ci t) ti)
+                normed (* (- (double (aget x idx)) mean) inv-std)
+                v (+ (* (double (aget gamma ci)) normed) (double (aget beta ci)))]
+            (aset out idx (float v))))))
+    out))
+
+(defn- ada-layer-norm-tc
+  "Kokoro `AdaLayerNorm` on `[T, C]` with style `s [128]` and `fc [2C, 128]`."
+  ^floats [^floats x t c ^floats s ^floats fc-w ^floats fc-b]
+  (let [t (long t)
+        c (long c)
+        h (run-linear-1d s 128 fc-w (* 2 c) fc-b)
+        out (float-array (* t c))]
+    (dotimes [ti t]
+      (let [base (* ti c)
+            mean (/ (loop [ci 0 acc 0.0]
+                      (if (>= ci c) acc (recur (inc ci) (+ acc (double (aget x (+ base ci)))))))
+                    (double c))
+            var (/ (loop [ci 0 acc 0.0]
+                     (if (>= ci c)
+                       acc
+                       (let [diff (- (double (aget x (+ base ci))) mean)]
+                         (recur (inc ci) (+ acc (* diff diff))))))
+                   (double c))
+            inv-std (/ 1.0 (Math/sqrt (+ var 1e-5)))]
+        (dotimes [ci c]
+          (let [normed (* (- (double (aget x (+ base ci))) mean) inv-std)
+                g (+ 1.0 (double (aget h ci)))
+                bt (double (aget h (+ c ci)))]
+            (aset out (+ base ci) (float (+ (* g normed) bt)))))))
+    out))
+
+(defn- adain1d-ct
+  "Kokoro `AdaIN1d` on `[C, T]` with style `s [128]` and `fc [2C, 128]`."
+  ^floats [^floats x c t ^floats s ^floats fc-w ^floats fc-b]
+  (let [c (long c)
+        t (long t)
+        h (run-linear-1d s 128 fc-w (* 2 c) fc-b)
+        out (float-array (* c t))]
+    (dotimes [ci c]
+      (let [base (* ci t)
+            mean (/ (loop [ti 0 acc 0.0]
+                      (if (>= ti t) acc (recur (inc ti) (+ acc (double (aget x (+ base ti)))))))
+                    (double t))
+            var (/ (loop [ti 0 acc 0.0]
+                     (if (>= ti t)
+                       acc
+                       (let [diff (- (double (aget x (+ base ti))) mean)]
+                         (recur (inc ti) (+ acc (* diff diff))))))
+                   (double t))
+            inv-std (/ 1.0 (Math/sqrt (+ var 1e-5)))
+            g (+ 1.0 (double (aget h ci)))
+            bt (double (aget h (+ c ci)))]
+        (dotimes [ti t]
+          (let [normed (* (- (double (aget x (+ base ti))) mean) inv-std)]
+            (aset out (+ base ti) (float (+ (* g normed) bt)))))))
+    out))
+
+(defn- leaky-relu-arr
+  ^floats [^floats x ^double slope]
+  (let [n (alength x)
+        out (float-array n)]
+    (dotimes [i n]
+      (let [v (double (aget x i))]
+        (aset out i (float (if (>= v 0.0) v (* slope v))))))
+    out))
+
+(defn- snake1d-arr
+  "Snake1D activation: `x + (1 / alpha) * sin(alpha * x)^2` on `[C, T]` with `alpha [C]`."
+  ^floats [^floats x c t ^floats alpha]
+  (let [c (long c)
+        t (long t)
+        out (float-array (* c t))]
+    (dotimes [ci c]
+      (let [base (* ci t)
+            a (double (aget alpha ci))
+            inv-a (/ 1.0 a)]
+        (dotimes [ti t]
+          (let [v (double (aget x (+ base ti)))
+                s (Math/sin (* a v))]
+            (aset out (+ base ti) (float (+ v (* inv-a s s))))))))
+    out))
+
+(defn- gelu-new-arr
+  "HuggingFace ALBERT `NewGELUActivation`: `0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`."
+  ^floats [^floats x]
+  (let [n (alength x)
+        c (Math/sqrt (/ 2.0 Math/PI))
+        out (float-array n)]
+    (dotimes [i n]
+      (let [v (double (aget x i))
+            inner (* c (+ v (* 0.044715 v v v)))]
+        (aset out i (float (* 0.5 v (+ 1.0 (Math/tanh inner)))))))
+    out))
+
+(defn- cat-channels
+  "Concatenates `[C_i, T]` float-arrays along the channel axis."
+  ^floats [arrs]
+  (let [total (long (reduce + 0 (map #(alength ^floats %) arrs)))
+        out (float-array total)]
+    (loop [rem arrs
+           off 0]
+      (if (empty? rem)
+        out
+        (let [^floats a (first rem)
+              len (alength a)]
+          (System/arraycopy a 0 out off len)
+          (recur (rest rem) (+ off len)))))))
+
+(defn- cat-style-tc
+  "Appends style `s [128]` to every timestep of `[T, C]` -> `[T, C + 128]`."
+  ^floats [^floats x t c ^floats s]
+  (let [t (long t)
+        c (long c)
+        sc (alength s)
+        out-c (+ c sc)
+        out (float-array (* t out-c))]
+    (dotimes [ti t]
+      (System/arraycopy x (* ti c) out (* ti out-c) c)
+      (System/arraycopy s 0 out (+ (* ti out-c) c) sc))
+    out))
+
+(defn- upsample-nearest-2x
+  "Nearest-neighbor 2x upsample along time axis of `[C, T]` -> `[C, 2*T]`."
+  ^floats [^floats x c t]
+  (let [c (long c)
+        t (long t)
+        t2 (* 2 t)
+        out (float-array (* c t2))]
+    (dotimes [ci c]
+      (let [in-base (* ci t)
+            out-base (* ci t2)]
+        (dotimes [ti t]
+          (let [v (aget x (+ in-base ti))]
+            (aset out (+ out-base (* 2 ti)) v)
+            (aset out (+ out-base (* 2 ti) 1) v)))))
+    out))
+
+(defn- reflection-pad-left-1
+  "PyTorch `ReflectionPad1d((1, 0))` on `[C, T]` -> `[C, T + 1]`."
+  ^floats [^floats x c t]
+  (let [c (long c)
+        t (long t)
+        t1 (inc t)
+        out (float-array (* c t1))]
+    (dotimes [ci c]
+      (let [in-base (* ci t)
+            out-base (* ci t1)]
+        (aset out out-base (aget x (+ in-base 1)))
+        (System/arraycopy x in-base out (inc out-base) t)))
+    out))
+
+;; Stage 1: CustomALBERT + bert_encoder
+
+(defn- multi-head-self-attention
+  "Multi-head self-attention for ALBERT (`num_heads=12`, `head_dim=64`) on `Q, K, V [T, 768]`."
+  ^floats [^floats q ^floats k ^floats v t num-heads head-dim]
+  (let [t (long t)
+        nh (long num-heads)
+        hd (long head-dim)
+        d (* nh hd)
+        scale (/ 1.0 (Math/sqrt (double hd)))
+        out (float-array (* t d))
+        scores (double-array t)]
+    (dotimes [h nh]
+      (let [h-off (* h hd)]
+        (dotimes [i t]
+          (let [qi-base (+ (* i d) h-off)
+                max-s (loop [j 0 mx Double/NEGATIVE_INFINITY]
+                        (if (>= j t)
+                          mx
+                          (let [kj-base (+ (* j d) h-off)
+                                dot (loop [m 0 acc 0.0]
+                                      (if (>= m hd)
+                                        (* acc scale)
+                                        (recur (inc m)
+                                               (+ acc (* (double (aget q (+ qi-base m)))
+                                                         (double (aget k (+ kj-base m))))))))]
+                            (aset scores j dot)
+                            (recur (inc j) (max mx dot)))))
+                sum-e (loop [j 0 se 0.0]
+                        (if (>= j t)
+                          se
+                          (let [e (Math/exp (- (aget scores j) max-s))]
+                            (aset scores j e)
+                            (recur (inc j) (+ se e)))))
+                inv-se (/ 1.0 sum-e)]
+            (dotimes [m hd]
+              (let [acc (loop [j 0 s 0.0]
+                          (if (>= j t)
+                            s
+                            (let [w (* (aget scores j) inv-se)
+                                  vj (double (aget v (+ (* j d) h-off m)))]
+                              (recur (inc j) (+ s (* w vj))))))]
+                (aset out (+ qi-base m) (float acc))))))))
+    out))
+
+(defn- run-albert!
+  "Stage 1: CustomALBERT (12 shared-weight layers) + `bert_encoder`."
+  [ctx cache weights input-ids]
+  (let [t (count input-ids)
+        emb-dim 128
+        hid-dim 768
+        inter-dim 2048
+        w-emb (w-data weights "bert.embeddings.word_embeddings.weight")
+        p-emb (w-data weights "bert.embeddings.position_embeddings.weight")
+        t-emb (w-data weights "bert.embeddings.token_type_embeddings.weight")
+        emb-sum (float-array (* t emb-dim))
+        _ (dotimes [ti t]
+            (let [tok (long (nth input-ids ti))
+                  w-base (* tok emb-dim)
+                  p-base (* ti emb-dim)
+                  o-base (* ti emb-dim)]
+              (dotimes [j emb-dim]
+                (aset emb-sum (+ o-base j)
+                      (float (+ (double (aget w-emb (+ w-base j)))
+                                (double (aget p-emb (+ p-base j)))
+                                (double (aget t-emb j))))))))
+        emb-norm (layer-norm-last-axis
+                  emb-sum t emb-dim
+                  (w-data weights "bert.embeddings.LayerNorm.weight")
+                  (w-data weights "bert.embeddings.LayerNorm.bias")
+                  1e-12)
+        x0 (run-linear! ctx cache emb-norm t emb-dim
+                        (w-data weights "bert.encoder.embedding_hidden_mapping_in.weight")
+                        hid-dim
+                        (w-data weights "bert.encoder.embedding_hidden_mapping_in.bias"))
+        pfx "bert.encoder.albert_layer_groups.0.albert_layers.0."
+        q-w (w-data weights (str pfx "attention.query.weight"))
+        q-b (w-data weights (str pfx "attention.query.bias"))
+        k-w (w-data weights (str pfx "attention.key.weight"))
+        k-b (w-data weights (str pfx "attention.key.bias"))
+        v-w (w-data weights (str pfx "attention.value.weight"))
+        v-b (w-data weights (str pfx "attention.value.bias"))
+        d-w (w-data weights (str pfx "attention.dense.weight"))
+        d-b (w-data weights (str pfx "attention.dense.bias"))
+        aln-w (w-data weights (str pfx "attention.LayerNorm.weight"))
+        aln-b (w-data weights (str pfx "attention.LayerNorm.bias"))
+        ffn-w (w-data weights (str pfx "ffn.weight"))
+        ffn-b (w-data weights (str pfx "ffn.bias"))
+        ffno-w (w-data weights (str pfx "ffn_output.weight"))
+        ffno-b (w-data weights (str pfx "ffn_output.bias"))
+        fln-w (w-data weights (str pfx "full_layer_layer_norm.weight"))
+        fln-b (w-data weights (str pfx "full_layer_layer_norm.bias"))
+        bert-dur (loop [layer 0
+                        x x0]
+                   (if (>= layer 12)
+                     x
+                     (let [q (run-linear! ctx cache x t hid-dim q-w hid-dim q-b)
+                           k (run-linear! ctx cache x t hid-dim k-w hid-dim k-b)
+                           v (run-linear! ctx cache x t hid-dim v-w hid-dim v-b)
+                           attn-ctx (multi-head-self-attention q k v t 12 64)
+                           attn-proj (run-linear! ctx cache attn-ctx t hid-dim d-w hid-dim d-b)
+                           x1 (layer-norm-last-axis (add-arrays x attn-proj) t hid-dim aln-w aln-b 1e-12)
+                           ffn-h (gelu-new-arr (run-linear! ctx cache x1 t hid-dim ffn-w inter-dim ffn-b))
+                           ffn-o (run-linear! ctx cache ffn-h t inter-dim ffno-w hid-dim ffno-b)
+                           x2 (layer-norm-last-axis (add-arrays x1 ffn-o) t hid-dim fln-w fln-b 1e-12)]
+                       (recur (inc layer) x2))))
+        d-en-tc (run-linear! ctx cache bert-dur t hid-dim
+                             (w-data weights "bert_encoder.weight")
+                             512
+                             (w-data weights "bert_encoder.bias"))
+        d-en (transpose-2d d-en-tc t 512)]
+    {:bert-dur bert-dur
+     :d-en d-en}))
+
+;; Shared AdainResBlk1d (used in ProsodyPredictor F0/N and Decoder encode/decode)
+
+(defn- run-adain-resblk1d!
+  ^floats [ctx cache weights ^String prefix ^floats x c-in c-out t ^floats s upsample?]
+  (let [c-in (long c-in)
+        c-out (long c-out)
+        t (long t)
+        t-out (if upsample? (* 2 t) t)
+        learned-sc? (not= c-in c-out)
+        ;; Residual branch
+        r1 (adain1d-ct x c-in t s
+                       (w-data weights (str prefix ".norm1.fc.weight"))
+                       (w-data weights (str prefix ".norm1.fc.bias")))
+        r2 (leaky-relu-arr r1 0.2)
+        r3 (if upsample?
+             (run-conv-transpose1d! ctx cache r2 c-in t
+                                    (w-data weights (str prefix ".pool.weight"))
+                                    c-in 3
+                                    (w-data weights (str prefix ".pool.bias"))
+                                    {:stride 2 :padding 1 :output-padding 1 :groups c-in})
+             r2)
+        r4 (run-conv1d! ctx cache r3 c-in t-out
+                        (w-data weights (str prefix ".conv1.weight"))
+                        c-out 3
+                        (w-data weights (str prefix ".conv1.bias"))
+                        {:stride 1 :padding 1})
+        r5 (adain1d-ct r4 c-out t-out s
+                       (w-data weights (str prefix ".norm2.fc.weight"))
+                       (w-data weights (str prefix ".norm2.fc.bias")))
+        r6 (leaky-relu-arr r5 0.2)
+        res (run-conv1d! ctx cache r6 c-out t-out
+                         (w-data weights (str prefix ".conv2.weight"))
+                         c-out 3
+                         (w-data weights (str prefix ".conv2.bias"))
+                         {:stride 1 :padding 1})
+        ;; Shortcut branch
+        sc0 (if upsample? (upsample-nearest-2x x c-in t) x)
+        sc (if learned-sc?
+             (run-conv1d! ctx cache sc0 c-in t-out
+                          (w-data weights (str prefix ".conv1x1.weight"))
+                          c-out 1 nil {:stride 1 :padding 0})
+             sc0)
+        inv-sqrt2 (/ 1.0 (Math/sqrt 2.0))
+        n (* c-out t-out)
+        out (float-array n)]
+    (dotimes [i n]
+      (aset out i (float (* (+ (double (aget res i)) (double (aget sc i))) inv-sqrt2))))
+    out))
+
+(defn- expand-by-durations
+  "Applies alignment matrix `X [C, T] @ pred_aln_trg [T, F]` by repeating column `t` `pred-dur[t]` times."
+  ^floats [^floats x-ct c t pred-dur total-frames]
+  (let [c (long c)
+        t (long t)
+        f (long total-frames)
+        out (float-array (* c f))]
+    (dotimes [ci c]
+      (let [in-base (* ci t)
+            out-base (* ci f)]
+        (loop [ti 0
+               fi 0]
+          (when (< ti t)
+            (let [v (aget x-ct (+ in-base ti))
+                  dur (long (nth pred-dur ti))]
+              (dotimes [k dur]
+                (aset out (+ out-base fi k) v))
+              (recur (inc ti) (+ fi dur)))))))
+    out))
+
+;; Stage 2: ProsodyPredictor
+
+(defn- run-prosody-predictor!
+  [ctx cache weights ^floats d-en t ^floats s-prosody speed]
+  (let [t (long t)
+        speed (double speed)
+        ;; DurationEncoder: 3x (BiLSTM + AdaLayerNorm + cat style)
+        x0 (cat-style-tc (transpose-2d d-en 512 t) t 512 s-prosody)
+        d (loop [i 0
+                 x x0]
+            (if (>= i 3)
+              x
+              (let [lstm-idx (* 2 i)
+                    aln-idx (inc lstm-idx)
+                    h (run-bilstm-by-prefix! ctx cache weights
+                                             (str "predictor.text_encoder.lstms." lstm-idx)
+                                             t 640 256 x)
+                    n (ada-layer-norm-tc h t 512 s-prosody
+                                         (w-data weights (str "predictor.text_encoder.lstms." aln-idx ".fc.weight"))
+                                         (w-data weights (str "predictor.text_encoder.lstms." aln-idx ".fc.bias")))
+                    c (cat-style-tc n t 512 s-prosody)]
+                (recur (inc i) c))))
+        x-dur (run-bilstm-by-prefix! ctx cache weights "predictor.lstm" t 640 256 d)
+        dur-logits (run-linear! ctx cache x-dur t 512
+                                (w-data weights "predictor.duration_proj.linear_layer.weight")
+                                50
+                                (w-data weights "predictor.duration_proj.linear_layer.bias"))
+        pred-dur (mapv (fn [ti]
+                         (let [base (* (long ti) 50)
+                               s-sum (loop [k 0 acc 0.0]
+                                       (if (>= k 50)
+                                         acc
+                                         (let [v (double (aget dur-logits (+ base k)))
+                                               sig (/ 1.0 (+ 1.0 (Math/exp (- v))))]
+                                           (recur (inc k) (+ acc sig)))))]
+                           (max 1 (long (Math/rint (/ s-sum speed))))))
+                       (range t))
+        total-frames (long (reduce + 0 pred-dur))
+        d-ct (transpose-2d d t 640)
+        en (expand-by-durations d-ct 640 t pred-dur total-frames)
+        ;; F0Ntrain
+        shared-out (transpose-2d
+                    (run-bilstm-by-prefix! ctx cache weights "predictor.shared"
+                                           total-frames 640 256
+                                           (transpose-2d en 640 total-frames))
+                    total-frames 512)
+        f0-0 (run-adain-resblk1d! ctx cache weights "predictor.F0.0" shared-out 512 512 total-frames s-prosody false)
+        f0-1 (run-adain-resblk1d! ctx cache weights "predictor.F0.1" f0-0 512 256 total-frames s-prosody true)
+        f0-2 (run-adain-resblk1d! ctx cache weights "predictor.F0.2" f0-1 256 256 (* 2 total-frames) s-prosody false)
+        f0-pred (run-conv1d! ctx cache f0-2 256 (* 2 total-frames)
+                             (w-data weights "predictor.F0_proj.weight")
+                             1 1
+                             (w-data weights "predictor.F0_proj.bias")
+                             {:stride 1 :padding 0})
+        n-0 (run-adain-resblk1d! ctx cache weights "predictor.N.0" shared-out 512 512 total-frames s-prosody false)
+        n-1 (run-adain-resblk1d! ctx cache weights "predictor.N.1" n-0 512 256 total-frames s-prosody true)
+        n-2 (run-adain-resblk1d! ctx cache weights "predictor.N.2" n-1 256 256 (* 2 total-frames) s-prosody false)
+        n-pred (run-conv1d! ctx cache n-2 256 (* 2 total-frames)
+                            (w-data weights "predictor.N_proj.weight")
+                            1 1
+                            (w-data weights "predictor.N_proj.bias")
+                            {:stride 1 :padding 0})]
+    {:d d
+     :duration-logits dur-logits
+     :pred-dur pred-dur
+     :total-frames total-frames
+     :en en
+     :f0-pred f0-pred
+     :n-pred n-pred}))
+
+;; Stage 3: TextEncoder
+
+(defn- run-text-encoder!
+  [ctx cache weights input-ids pred-dur total-frames]
+  (let [t (count input-ids)
+        emb-w (w-data weights "text_encoder.embedding.weight")
+        x-tc (float-array (* t 512))
+        _ (dotimes [ti t]
+            (System/arraycopy emb-w (* (long (nth input-ids ti)) 512) x-tc (* ti 512) 512))
+        x-ct (loop [i 0
+                    x (transpose-2d x-tc t 512)]
+               (if (>= i 3)
+                 x
+                 (let [c (run-conv1d! ctx cache x 512 t
+                                      (w-data weights (str "text_encoder.cnn." i ".0.weight"))
+                                      512 5
+                                      (w-data weights (str "text_encoder.cnn." i ".0.bias"))
+                                      {:stride 1 :padding 2})
+                       n (channel-layer-norm c 512 t
+                                             (w-data weights (str "text_encoder.cnn." i ".1.gamma"))
+                                             (w-data weights (str "text_encoder.cnn." i ".1.beta"))
+                                             1e-5)
+                       a (leaky-relu-arr n 0.2)]
+                   (recur (inc i) a))))
+        t-en (transpose-2d
+              (run-bilstm-by-prefix! ctx cache weights "text_encoder.lstm" t 512 256
+                                     (transpose-2d x-ct 512 t))
+              t 512)
+        asr (expand-by-durations t-en 512 t pred-dur total-frames)]
+    {:t-en t-en
+     :asr asr}))
+
+;; Stage 4: Decoder + iSTFTNet Generator
+
+(defn- interp-linear-1d
+  "Exact PyTorch `F.interpolate(..., mode='linear', align_corners=False)` on `[C, L_in]` -> `[C, L_out]`."
+  ^doubles [^doubles x c l-in l-out]
+  (let [c (long c)
+        l-in (long l-in)
+        l-out (long l-out)
+        scale (/ (double l-in) (double l-out))
+        out (double-array (* c l-out))]
+    (dotimes [ci c]
+      (let [in-base (* ci l-in)
+            out-base (* ci l-out)]
+        (dotimes [j l-out]
+          (let [src (- (* (+ (double j) 0.5) scale) 0.5)
+                src-c (max 0.0 (min (double (dec l-in)) src))
+                i0 (long (Math/floor src-c))
+                i1 (min (dec l-in) (inc i0))
+                w (- src-c (double i0))
+                v (+ (* (- 1.0 w) (aget x (+ in-base i0)))
+                     (* w (aget x (+ in-base i1))))]
+            (aset out (+ out-base j) v)))))
+    out))
+
+(defn- run-hn-nsf-source
+  "Exact Kokoro `SourceModuleHnNSF` (upsample_scale=300, harmonic_num=8, sr=24000).
+   Supports `:deterministic? true` (zero phase init & zero noise for exact PyTorch parity)
+   or seeded natural noise (`:deterministic? false :seed 2026`)."
+  ^floats [weights ^floats f0-pred {:keys [deterministic? seed]
+                                    :or {deterministic? false seed 2026}}]
+  (let [n-frames (alength f0-pred)
+        scale 300
+        n-samples (* n-frames scale)
+        n-harm 9
+        sr 24000.0
+        amp 0.1
+        noise-std 0.003
+        v-thresh 10.0
+        rng (when-not deterministic? (java.util.Random. (long seed)))
+        ;; Nearest-neighbor upsample F0 by 300 -> [n-samples]
+        f0-up (double-array n-samples)
+        uv (double-array n-samples)
+        _ (dotimes [fi n-frames]
+            (let [fv (double (aget f0-pred fi))
+                  v (if (> fv v-thresh) 1.0 0.0)
+                  base (* fi scale)]
+              (dotimes [s scale]
+                (aset f0-up (+ base s) fv)
+                (aset uv (+ base s) v))))
+        ;; rad_values [n-harm, n-samples] = (f0 * mult / sr) % 1
+        rad (double-array (* n-harm n-samples))
+        _ (dotimes [h n-harm]
+            (let [mult (double (inc h))
+                  base (* h n-samples)
+                  r-ini (if (or deterministic? (zero? h)) 0.0 (.nextDouble ^java.util.Random rng))]
+              (dotimes [t n-samples]
+                (let [v (/ (* (aget f0-up t) mult) sr)
+                      frac (- v (Math/floor v))
+                      frac (if (zero? t) (+ frac r-ini) frac)]
+                  (aset rad (+ base t) frac)))))
+        ;; Downsample by 1/300 -> cumsum * 2*pi -> *300 -> upsample by 300
+        rad-down (interp-linear-1d rad n-harm n-samples n-frames)
+        phase-down (double-array (* n-harm n-frames))
+        _ (dotimes [h n-harm]
+            (let [base (* h n-frames)]
+              (loop [fi 0 acc 0.0]
+                (when (< fi n-frames)
+                  (let [acc2 (+ acc (aget rad-down (+ base fi)))]
+                    (aset phase-down (+ base fi) (* acc2 2.0 Math/PI (double scale)))
+                    (recur (inc fi) acc2))))))
+        phase-up (interp-linear-1d phase-down n-harm n-frames n-samples)
+        ;; Combine harmonics with l_linear [1, 9] + bias [1] + tanh
+        lin-w (w-data weights "decoder.generator.m_source.l_linear.weight")
+        lin-b (double (aget (w-data weights "decoder.generator.m_source.l_linear.bias") 0))
+        har-source (float-array n-samples)]
+    (dotimes [t n-samples]
+      (let [u (aget uv t)
+            n-amp (+ (* u noise-std) (* (- 1.0 u) (/ amp 3.0)))
+            acc (loop [h 0 s lin-b]
+                  (if (>= h n-harm)
+                    s
+                    (let [sw (* (Math/sin (aget phase-up (+ (* h n-samples) t))) amp u)
+                          sw (if deterministic?
+                               sw
+                               (+ sw (* n-amp (.nextGaussian ^java.util.Random rng))))]
+                      (recur (inc h) (+ s (* sw (double (aget lin-w h))))))))]
+        (aset har-source t (float (Math/tanh acc)))))
+    har-source))
+
+(defn- run-forward-stft
+  "Exact PyTorch `TorchSTFT.transform` (`n_fft=20, hop_length=5, center=True, pad_mode='reflect'`).
+   Returns flat `[22, frames]` float-array (`[mag(11), phase(11)]`)."
+  ^floats [^floats wav]
+  (let [n (alength wav)
+        n-fft 20
+        hop 5
+        pad 10
+        n-bins 11
+        padded-len (+ n (* 2 pad))
+        padded (double-array padded-len)
+        _ (dotimes [i pad]
+            (aset padded i (double (aget wav (- pad i))))
+            (aset padded (+ pad n i) (double (aget wav (- n 2 i)))))
+        _ (dotimes [i n]
+            (aset padded (+ pad i) (double (aget wav i))))
+        frames (inc (quot (- padded-len n-fft) hop))
+        win (hann-window n-fft)
+        cos-tbl (double-array (* n-bins n-fft))
+        sin-tbl (double-array (* n-bins n-fft))
+        _ (dotimes [k n-bins]
+            (dotimes [j n-fft]
+              (let [ang (/ (* 2.0 Math/PI (double k) (double j)) (double n-fft))
+                    w (aget win j)
+                    c-val (* w (Math/cos ang))
+                    ;; Exact 0.0 for DC (k=0) and Nyquist (k=n_fft/2) so im never gets +/-1e-16 sign flips
+                    s-val (if (or (zero? k) (= k (quot n-fft 2)))
+                            0.0
+                            (* -1.0 w (Math/sin ang)))]
+                (aset cos-tbl (+ (* k n-fft) j) c-val)
+                (aset sin-tbl (+ (* k n-fft) j) s-val))))
+        out (float-array (* 2 n-bins frames))]
+    (dotimes [f frames]
+      (let [f-start (* f hop)]
+        (dotimes [k n-bins]
+          (let [tbl-base (* k n-fft)]
+            (loop [j 0 re 0.0 im 0.0]
+              (if (>= j n-fft)
+                (let [mag (Math/hypot re im)
+                      ph (cond
+                           (and (< (Math/abs re) 1e-12) (< (Math/abs im) 1e-12)) 0.0
+                           (and (< (Math/abs im) 1e-12) (< re 0.0)) Math/PI
+                           :else (Math/atan2 im re))]
+                  (aset out (+ (* k frames) f) (float mag))
+                  (aset out (+ (* (+ n-bins k) frames) f) (float ph)))
+                (let [x (aget padded (+ f-start j))]
+                  (recur (inc j)
+                         (+ re (* x (aget cos-tbl (+ tbl-base j))))
+                         (+ im (* x (aget sin-tbl (+ tbl-base j))))))))))))
+    out))
+
+(defn- run-adain-resblock1!
+  "Kokoro iSTFTNet `AdaINResBlock1` (3 dilated conv1 + 3 conv2 + Snake1D + AdaIN1d)."
+  ^floats [ctx cache weights ^String prefix ^floats x c t k dilations ^floats s]
+  (let [c (long c)
+        t (long t)
+        k (long k)]
+    (loop [j 0
+           cur x]
+      (if (>= j 3)
+        cur
+        (let [d (long (nth dilations j))
+              pad1 (quot (- (* k d) d) 2)
+              pad2 (quot (dec k) 2)
+              xt1 (adain1d-ct cur c t s
+                              (w-data weights (str prefix ".adain1." j ".fc.weight"))
+                              (w-data weights (str prefix ".adain1." j ".fc.bias")))
+              xt2 (snake1d-arr xt1 c t (w-data weights (str prefix ".alpha1." j)))
+              xt3 (run-conv1d! ctx cache xt2 c t
+                               (w-data weights (str prefix ".convs1." j ".weight"))
+                               c k
+                               (w-data weights (str prefix ".convs1." j ".bias"))
+                               {:stride 1 :padding pad1 :dilation d})
+              xt4 (adain1d-ct xt3 c t s
+                              (w-data weights (str prefix ".adain2." j ".fc.weight"))
+                              (w-data weights (str prefix ".adain2." j ".fc.bias")))
+              xt5 (snake1d-arr xt4 c t (w-data weights (str prefix ".alpha2." j)))
+              xt6 (run-conv1d! ctx cache xt5 c t
+                               (w-data weights (str prefix ".convs2." j ".weight"))
+                               c k
+                               (w-data weights (str prefix ".convs2." j ".bias"))
+                               {:stride 1 :padding pad2 :dilation 1})]
+          (recur (inc j) (add-arrays cur xt6)))))))
+
+(defn- run-decoder!
+  [ctx cache weights ^floats asr ^floats f0-pred ^floats n-pred total-frames ^floats s-dec opts]
+  (let [f (long total-frames)
+        f2 (* 2 f)
+        f0-c (run-conv1d! ctx cache f0-pred 1 f2
+                          (w-data weights "decoder.F0_conv.weight")
+                          1 3
+                          (w-data weights "decoder.F0_conv.bias")
+                          {:stride 2 :padding 1})
+        n-c (run-conv1d! ctx cache n-pred 1 f2
+                         (w-data weights "decoder.N_conv.weight")
+                         1 3
+                         (w-data weights "decoder.N_conv.bias")
+                         {:stride 2 :padding 1})
+        x-enc-in (cat-channels [asr f0-c n-c])
+        dec-encode (run-adain-resblk1d! ctx cache weights "decoder.encode" x-enc-in 514 1024 f s-dec false)
+        asr-res (run-conv1d! ctx cache asr 512 f
+                             (w-data weights "decoder.asr_res.0.weight")
+                             64 1
+                             (w-data weights "decoder.asr_res.0.bias")
+                             {:stride 1 :padding 0})
+        d0 (run-adain-resblk1d! ctx cache weights "decoder.decode.0"
+                                (cat-channels [dec-encode asr-res f0-c n-c]) 1090 1024 f s-dec false)
+        d1 (run-adain-resblk1d! ctx cache weights "decoder.decode.1"
+                                (cat-channels [d0 asr-res f0-c n-c]) 1090 1024 f s-dec false)
+        d2 (run-adain-resblk1d! ctx cache weights "decoder.decode.2"
+                                (cat-channels [d1 asr-res f0-c n-c]) 1090 1024 f s-dec false)
+        dec-decode (run-adain-resblk1d! ctx cache weights "decoder.decode.3"
+                                        (cat-channels [d2 asr-res f0-c n-c]) 1090 512 f s-dec true)
+        ;; Generator
+        har-source (run-hn-nsf-source weights f0-pred opts)
+        har (run-forward-stft har-source)
+        l-har (quot (alength har) 22)
+        ;; Upsample stage 0: [512, 2F] -> [256, 20F]
+        x0 (leaky-relu-arr dec-decode 0.1)
+        xs0-c (run-conv1d! ctx cache har 22 l-har
+                           (w-data weights "decoder.generator.noise_convs.0.weight")
+                           256 12
+                           (w-data weights "decoder.generator.noise_convs.0.bias")
+                           {:stride 6 :padding 3})
+        l0 (quot (alength xs0-c) 256)
+        xs0 (run-adain-resblock1! ctx cache weights "decoder.generator.noise_res.0" xs0-c 256 l0 7 [1 3 5] s-dec)
+        up0 (run-conv-transpose1d! ctx cache x0 512 f2
+                                   (w-data weights "decoder.generator.ups.0.weight")
+                                   256 20
+                                   (w-data weights "decoder.generator.ups.0.bias")
+                                   {:stride 10 :padding 5})
+        x0-sum (add-arrays up0 xs0)
+        rb0 (run-adain-resblock1! ctx cache weights "decoder.generator.resblocks.0" x0-sum 256 l0 3 [1 3 5] s-dec)
+        rb1 (run-adain-resblock1! ctx cache weights "decoder.generator.resblocks.1" x0-sum 256 l0 7 [1 3 5] s-dec)
+        rb2 (run-adain-resblock1! ctx cache weights "decoder.generator.resblocks.2" x0-sum 256 l0 11 [1 3 5] s-dec)
+        x0-out (let [n (alength rb0)
+                     out (float-array n)]
+                 (dotimes [i n]
+                   (aset out i (float (/ (+ (double (aget rb0 i)) (double (aget rb1 i)) (double (aget rb2 i))) 3.0))))
+                 out)
+        ;; Upsample stage 1: [256, 20F] -> [128, 120F + 1]
+        x1 (leaky-relu-arr x0-out 0.1)
+        xs1-c (run-conv1d! ctx cache har 22 l-har
+                           (w-data weights "decoder.generator.noise_convs.1.weight")
+                           128 1
+                           (w-data weights "decoder.generator.noise_convs.1.bias")
+                           {:stride 1 :padding 0})
+        l1 (quot (alength xs1-c) 128)
+        xs1 (run-adain-resblock1! ctx cache weights "decoder.generator.noise_res.1" xs1-c 128 l1 11 [1 3 5] s-dec)
+        up1 (run-conv-transpose1d! ctx cache x1 256 l0
+                                   (w-data weights "decoder.generator.ups.1.weight")
+                                   128 12
+                                   (w-data weights "decoder.generator.ups.1.bias")
+                                   {:stride 6 :padding 3})
+        up1-pad (reflection-pad-left-1 up1 128 (quot (alength up1) 128))
+        x1-sum (add-arrays up1-pad xs1)
+        rb3 (run-adain-resblock1! ctx cache weights "decoder.generator.resblocks.3" x1-sum 128 l1 3 [1 3 5] s-dec)
+        rb4 (run-adain-resblock1! ctx cache weights "decoder.generator.resblocks.4" x1-sum 128 l1 7 [1 3 5] s-dec)
+        rb5 (run-adain-resblock1! ctx cache weights "decoder.generator.resblocks.5" x1-sum 128 l1 11 [1 3 5] s-dec)
+        x1-out (let [n (alength rb3)
+                     out (float-array n)]
+                 (dotimes [i n]
+                   (aset out i (float (/ (+ (double (aget rb3 i)) (double (aget rb4 i)) (double (aget rb5 i))) 3.0))))
+                 out)
+        ;; Post conv + exp(mag) & sin(phase) -> CustomSTFT inverse
+        x-post-in (leaky-relu-arr x1-out 0.01)
+        x-post (run-conv1d! ctx cache x-post-in 128 l1
+                            (w-data weights "decoder.generator.conv_post.weight")
+                            22 7
+                            (w-data weights "decoder.generator.conv_post.bias")
+                            {:stride 1 :padding 3})
+        n-bins 11
+        spec (float-array (* n-bins l1))
+        phase (float-array (* n-bins l1))
+        _ (dotimes [i (* n-bins l1)]
+            (aset spec i (float (Math/exp (double (aget x-post i)))))
+            (aset phase i (float (Math/sin (double (aget x-post (+ (* n-bins l1) i)))))))
+        audio (run-custom-istft! ctx spec phase {:frames l1 :n-fft 20 :hop-length 5})]
+    {:dec-encode dec-encode
+     :dec-decode dec-decode
+     :har-source har-source
+     :har har
+     :gen-spec spec
+     :gen-phase phase
+     :audio audio}))
+
+;; ---------------------------------------------------------------------------
+;; 9. High-Level Kokoro-82M Public API
+;; ---------------------------------------------------------------------------
+
+(defn load-kokoro-weights!
+  "Loads all 459 weight-norm-folded FP32 tensors from `kokoro-v1_0-folded.safetensors`
+   via Panama FFM zero-copy mmap."
+  [safetensors-path]
+  (read-safetensors-f32 safetensors-path))
+
+(defn load-voice-pack!
+  "Loads a Kokoro-82M voice pack `.safetensors` (`[510, 1, 256]` FP32 embedding table)."
+  [voice-safetensors-path]
+  (let [tensors (read-safetensors-f32 voice-safetensors-path)
+        entry (or (get tensors "voice") (first (vals tensors)))]
+    (when-not entry
+      (throw (ex-info "Empty voice pack safetensors" {:path voice-safetensors-path})))
+    entry))
+
+(defn select-voice-style
+  "Selects the `[256]` style vector for a phoneme sequence of length `n-phonemes`
+   (excluding BOS/EOS `0` tokens, matching Kokoro `KPipeline`: `voice[len(ps) - 1]`)."
+  ^floats [voice-pack n-phonemes]
+  (let [^floats data (:data voice-pack)
+        shape (:shape voice-pack)
+        max-idx (dec (long (first shape)))
+        idx (max 0 (min max-idx (dec (long n-phonemes))))
+        out (float-array 256)]
+    (System/arraycopy data (* idx 256) out 0 256)
+    out))
+
+(defn synthesize-speech!
+  "End-to-end Kokoro-82M speech synthesis on `:uop-cpu`.
+
+   Parameters:
+   - `weights`: map loaded by `load-kokoro-weights!`
+   - `voice-pack`: map loaded by `load-voice-pack!`
+   - `text`: English text string (ignored if `:phonemes` is explicitly provided)
+   - `opts`: optional map:
+     - `:speed` (default `1.0`)
+     - `:phonemes` (explicit Kokoro IPA phoneme string, bypassing `text->phonemes`)
+     - `:deterministic?` (default `false`; set `true` for zero-noise exact PyTorch parity)
+     - `:seed` (default `2026`, RNG seed for hn-NSF unvoiced/voiced noise)
+     - `:return-intermediates?` (default `false`; includes stage tensors for parity checks)
+     - `:ctx` (optional pre-initialized `:uop-cpu` context)
+
+   Returns `{:pcm float-array :wav-bytes byte-array :sample-rate 24000
+             :duration-sec double :phonemes str :input-ids vec :pred-dur vec
+             :latency-ms double}` (plus `:intermediates` when requested)."
+  ([weights voice-pack text]
+   (synthesize-speech! weights voice-pack text {}))
+  ([weights voice-pack text {:keys [speed phonemes deterministic? seed return-intermediates? ctx kernel-cache]
+                             :or {speed 1.0 deterministic? false seed 2026 return-intermediates? false}}]
+   (let [t0 (System/nanoTime)
+         ph (or phonemes (phonemizer/text->phonemes text))
+         input-ids (phonemizer/phonemes->input-ids ph)
+         n-phonemes (- (count input-ids) 2)
+         t (count input-ids)
+         style-256 (select-voice-style voice-pack n-phonemes)
+         s-dec (let [a (float-array 128)] (System/arraycopy style-256 0 a 0 128) a)
+         s-prosody (let [a (float-array 128)] (System/arraycopy style-256 128 a 0 128) a)
+         ctx (or ctx (ein/init-backend! :uop-cpu {:quiet? true}))
+         own-cache? (nil? kernel-cache)
+         cache (or kernel-cache (atom {}))]
+     (try
+       (let [s1 (run-albert! ctx cache weights input-ids)
+             s2 (run-prosody-predictor! ctx cache weights (:d-en s1) t s-prosody (double speed))
+             s3 (run-text-encoder! ctx cache weights input-ids (:pred-dur s2) (:total-frames s2))
+             s4 (run-decoder! ctx cache weights (:asr s3) (:f0-pred s2) (:n-pred s2)
+                              (:total-frames s2) s-dec
+                              {:deterministic? deterministic? :seed seed})
+             ^floats pcm (:audio s4)
+             wav-bytes (pcm-f32->wav-bytes pcm 24000)
+             latency-ms (/ (double (- (System/nanoTime) t0)) 1e6)
+             base {:pcm pcm
+                   :wav-bytes wav-bytes
+                   :sample-rate 24000
+                   :duration-sec (/ (double (alength pcm)) 24000.0)
+                   :phonemes ph
+                   :input-ids input-ids
+                   :pred-dur (:pred-dur s2)
+                   :latency-ms latency-ms}]
+         (if return-intermediates?
+           (assoc base :intermediates
+                  {:style-256 style-256
+                   :bert-dur (:bert-dur s1)
+                   :d-en (:d-en s1)
+                   :d (:d s2)
+                   :duration-logits (:duration-logits s2)
+                   :en (:en s2)
+                   :f0-pred (:f0-pred s2)
+                   :n-pred (:n-pred s2)
+                   :t-en (:t-en s3)
+                   :asr (:asr s3)
+                   :dec-encode (:dec-encode s4)
+                   :dec-decode (:dec-decode s4)
+                   :har-source (:har-source s4)
+                   :har (:har s4)
+                   :gen-spec (:gen-spec s4)
+                   :gen-phase (:gen-phase s4)})
+           base))
+       (finally
+         (when own-cache?
+           (close-kernel-cache! cache)))))))

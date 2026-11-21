@@ -16,6 +16,7 @@
             [clojure.test.check.properties :as prop]
             [einsum.core :as ein]
             [einsum.models.kokoro :as kokoro]
+            [einsum.models.kokoro-phonemizer :as phonemizer]
             [einsum.uop.lower :as uop-lower]
             [einsum.uop.opt :as opt]
             [einsum.uop.render :as render]
@@ -303,3 +304,144 @@
                 diff (max-abs-diff ref-data actual)]
             (println (format "[M2b real-weight parity] text_encoder.lstm (512->256x2) max |Δ| = %.2e" diff))
             (is (< diff 1e-4))))))))
+
+(defn- pearson-corr
+  ^double [^floats a ^floats b]
+  (let [n (min (alength a) (alength b))]
+    (if (zero? n)
+      0.0
+      (let [ma (/ (loop [i 0 s 0.0] (if (>= i n) s (recur (inc i) (+ s (double (aget a i)))))) (double n))
+            mb (/ (loop [i 0 s 0.0] (if (>= i n) s (recur (inc i) (+ s (double (aget b i)))))) (double n))]
+        (loop [i 0 num 0.0 da 0.0 db 0.0]
+          (if (>= i n)
+            (let [denom (Math/sqrt (* da db))]
+              (if (pos? denom) (/ num denom) 0.0))
+            (let [xa (- (double (aget a i)) ma)
+                  xb (- (double (aget b i)) mb)]
+              (recur (inc i) (+ num (* xa xb)) (+ da (* xa xa)) (+ db (* xb xb))))))))))
+
+(defn- rms-and-peak
+  [^floats pcm]
+  (let [n (alength pcm)]
+    (loop [i 0 sum-sq 0.0 peak 0.0]
+      (if (>= i n)
+        {:rms (if (pos? n) (Math/sqrt (/ sum-sq (double n))) 0.0)
+         :peak peak}
+        (let [v (double (aget pcm i))]
+          (recur (inc i) (+ sum-sq (* v v)) (max peak (Math/abs v))))))))
+
+(defspec ^{:doc "M4a pure-Clojure phonemizer maps arbitrary English sentences into valid Kokoro vocab IDs wrapped with BOS/EOS 0."}
+  prop-m4a-phonemizer-valid-vocab-and-bos-eos
+  40
+  (prop/for-all [words (gen/vector
+                        (gen/elements ["Hello" "from" "Bitecho" "Hive" "neural" "speech" "synthesis"
+                                       "quantum" "bright" "cloud" "running" "quickly" "42" "engine"
+                                       "world" "whisper" "stream" "kernel" "voice" "circle"])
+                        1 8)
+                 punct (gen/elements ["." "!" "?" ""])]
+                (let [text (str (str/join " " words) punct)
+                      {:keys [phonemes input-ids]} (phonemizer/text->input-ids text)]
+                  (and (pos? (count phonemes))
+                       (every? #(contains? phonemizer/kokoro-vocab %) phonemes)
+                       (= 0 (first input-ids))
+                       (= 0 (last input-ids))
+                       (= (+ 2 (count phonemes)) (count input-ids))
+                       (every? #(and (pos? %) (< % 178)) (subvec input-ids 1 (dec (count input-ids))))))))
+
+(deftest test-m4a-bitecho-hive-phonemization
+  (testing "Hello from Bitecho Hive. maps to exact Kokoro IPA and token IDs"
+    (let [{:keys [phonemes input-ids]} (phonemizer/text->input-ids "Hello from Bitecho Hive.")]
+      (is (= "həlˈO fɹˈʌm bˈItɛkO hˈIv." phonemes))
+      (is (= 0 (first input-ids)))
+      (is (= 0 (last input-ids)))
+      (is (= 27 (count input-ids)))))
+  (let [cfg-f (io/file "/tmp/kokoro-82m-weights/config.json")]
+    (when (.isFile cfg-f)
+      (testing "Embedded kokoro-vocab matches config.json vocab exactly"
+        (is (= (phonemizer/load-vocab (.getPath cfg-f)) phonemizer/kokoro-vocab))))))
+
+(deftest test-m4c-end-to-end-pytorch-kmodel-parity
+  (let [folded-f (io/file "/tmp/kokoro-82m-weights/kokoro-v1_0-folded.safetensors")
+        voice-f (io/file "/tmp/kokoro-82m-weights/af_heart.safetensors")
+        golden-f (io/file "/tmp/kokoro-82m-weights/kokoro-m4-e2e-golden.safetensors")]
+    (when (and (.isFile folded-f) (.isFile voice-f) (.isFile golden-f))
+      (testing "Full 459-tensor Kokoro-82M end-to-end inference matches PyTorch KModel at every stage"
+        (let [weights (kokoro/load-kokoro-weights! (.getPath folded-f))
+              voice (kokoro/load-voice-pack! (.getPath voice-f))
+              golden (kokoro/read-safetensors-f32 (.getPath golden-f))
+              ctx (ein/init-backend! :uop-cpu {:quiet? true})
+              kcache (atom {})
+              res (kokoro/synthesize-speech! weights voice "Hello from Bitecho Hive."
+                                             {:speed 1.0
+                                              :deterministic? true
+                                              :return-intermediates? true
+                                              :ctx ctx
+                                              :kernel-cache kcache})
+              im (:intermediates res)
+              ref-pred-dur (mapv #(Math/round (double %)) (seq ^floats (:data (get golden "pred_dur"))))
+              stage-checks [["bert_dur" (:bert-dur im) 1e-3]
+                            ["d_en" (:d-en im) 1e-3]
+                            ["d" (:d im) 1e-3]
+                            ["duration_logits" (:duration-logits im) 1e-3]
+                            ["en" (:en im) 1e-3]
+                            ["F0_pred" (:f0-pred im) 5e-2]
+                            ["N_pred" (:n-pred im) 5e-2]
+                            ["t_en" (:t-en im) 1e-3]
+                            ["asr" (:asr im) 1e-3]
+                            ["dec_encode" (:dec-encode im) 5e-2]
+                            ["dec_decode" (:dec-decode im) 5e-2]
+                            ["har_source" (:har-source im) 5e-2]]]
+          (try
+            (is (= 459 (count weights)))
+            (is (= ref-pred-dur (:pred-dur res)))
+            (doseq [[k actual tol] stage-checks]
+              (let [^floats ref-arr (:data (get golden k))
+                    diff (max-abs-diff ref-arr actual)
+                    corr (pearson-corr ref-arr actual)]
+                (println (format "[M4c E2E parity] %-16s max |Δ| = %.3e  corr = %.6f" k diff corr))
+                (is (< diff tol) (str k " exceeded tolerance " tol ": " diff))
+                (is (> corr 0.999) (str k " correlation too low: " corr))))
+            ;; Verify har magnitude + generator spec/phase + final 24 kHz audio
+            (let [^floats ref-har (:data (get golden "har"))
+                  ^floats act-har (:har im)
+                  half (quot (alength ref-har) 2)
+                  ref-mag (java.util.Arrays/copyOf ref-har half)
+                  act-mag (java.util.Arrays/copyOf act-har half)
+                  mag-diff (max-abs-diff ref-mag act-mag)
+                  mag-corr (pearson-corr ref-mag act-mag)
+                  spec-corr (pearson-corr (:data (get golden "gen_spec")) (:gen-spec im))
+                  phase-corr (pearson-corr (:data (get golden "gen_phase")) (:gen-phase im))]
+              (println (format "[M4c E2E parity] %-16s max |Δ| = %.3e  corr = %.6f" "har_mag" mag-diff mag-corr))
+              (println (format "[M4c E2E parity] %-16s corr = %.6f" "gen_spec" spec-corr))
+              (println (format "[M4c E2E parity] %-16s corr = %.6f" "gen_phase" phase-corr))
+              (is (> mag-corr 0.999))
+              (is (> spec-corr 0.999))
+              (is (> phase-corr 0.995)))
+            (let [^floats ref-audio (:data (get golden "audio"))
+                  ^floats act-audio (:pcm res)
+                  diff (max-abs-diff ref-audio act-audio)
+                  corr (pearson-corr ref-audio act-audio)
+                  {:keys [rms peak]} (rms-and-peak act-audio)]
+              (println (format "[M4c E2E parity] %-16s max |Δ| = %.3e  corr = %.6f  len=%d  dur=%.3fs  rms=%.4f  peak=%.4f  latency=%.1fms"
+                               "audio_24kHz" diff corr (alength act-audio) (:duration-sec res) rms peak (:latency-ms res)))
+              (is (= (alength ref-audio) (alength act-audio)))
+              (is (> corr 0.99))
+              (is (< diff 1e-1)))
+            ;; Synthesize natural speech WAV to /tmp/kokoro-m4-hello.wav and validate metrics
+            (let [nat (kokoro/synthesize-speech! weights voice "Hello from Bitecho Hive."
+                                                 {:speed 1.0 :deterministic? false :seed 2026
+                                                  :ctx ctx :kernel-cache kcache})
+                  {:keys [rms peak]} (rms-and-peak (:pcm nat))
+                  wav-path "/tmp/kokoro-m4-hello.wav"]
+              (with-open [fos (io/output-stream wav-path)]
+                (.write fos ^bytes (:wav-bytes nat)))
+              (println (format "[M4c WAV] %s bytes=%d dur=%.3fs rms=%.4f peak=%.4f latency=%.1fms"
+                               wav-path (alength ^bytes (:wav-bytes nat)) (:duration-sec nat) rms peak (:latency-ms nat)))
+              (is (= "RIFF" (String. ^bytes (:wav-bytes nat) 0 4 "US-ASCII")))
+              (is (= "WAVE" (String. ^bytes (:wav-bytes nat) 8 4 "US-ASCII")))
+              (is (<= 1.5 (:duration-sec nat) 3.0))
+              (is (<= 0.03 rms 0.30))
+              (is (<= 0.20 peak 0.99)))
+            (finally
+              (doseq [k (vals @kcache)]
+                (try (.close ^java.lang.AutoCloseable k) (catch Exception _ nil))))))))))
