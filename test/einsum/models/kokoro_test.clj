@@ -445,3 +445,77 @@
             (finally
               (doseq [k (vals @kcache)]
                 (try (.close ^java.lang.AutoCloseable k) (catch Exception _ nil))))))))))
+
+;; ---------------------------------------------------------------------------
+;; M5b: Full 459-Tensor Kokoro-82M :uop-webgpu Graph Compiler & Exporter
+;; ---------------------------------------------------------------------------
+
+(defspec ^{:doc "M5b: compile-kokoro-full-webgpu-graph emits subgroup-free WGSL shaders with <=8 bindings, valid 2D grids (gx <= 65535), and complete stage coverage across arbitrary (t-tok, f-frames)."}
+  prop-kokoro-full-webgpu-graph-invariants
+  8
+  (prop/for-all [t-tok (gen/elements [8 16 27 32])
+                 f-frames (gen/elements [16 32 64 87])]
+                (let [g (kokoro/compile-kokoro-full-webgpu-graph {:t-tok t-tok :f-frames f-frames})
+                      shaders (:shaders g)
+                      dispatches (:dispatches g)
+                      valid-shader? (fn [[_ src]]
+                                      (and (string? src)
+                                           (pos? (count src))
+                                           (not (str/includes? src "enable subgroups"))
+                                           (not (str/includes? src "subgroup"))
+                                           (str/includes? src "@compute @workgroup_size")
+                                           (str/includes? src "fn main(")
+                                           (<= (count (re-seq #"@binding\(" src)) 8)))
+                      valid-dispatch? (fn [d]
+                                        (let [[gx gy gz] (:grid d)
+                                              [lx ly lz] (:local d)]
+                                          (and (contains? shaders (:shader-key d))
+                                               (pos? (long gx)) (<= (long gx) 65535)
+                                               (pos? (long gy)) (<= (long gy) 65535)
+                                               (pos? (long gz))
+                                               (pos? (long lx)) (pos? (long ly)) (pos? (long lz))
+                                               (<= (* (long lx) (long ly) (long lz)) 256))))]
+                  (and (= "clj-einsum:uop-webgpu" (:engine g))
+                       (= "Kokoro-82M" (:model g))
+                       (= t-tok (:t-tok g))
+                       (= f-frames (:f-frames g))
+                       (= (+ (* 120 f-frames) 1) (:l-har g))
+                       (= (* 600 f-frames) (:out-samples g))
+                       (>= (count shaders) 45)
+                       (every? valid-shader? shaders)
+                       (>= (count dispatches) 40)
+                       (every? valid-dispatch? dispatches)
+                       (= 457 (count (:active-weight-keys g)))))))
+
+(deftest test-m5b-full-webgpu-buckets-and-export
+  (let [folded-f (io/file "/tmp/kokoro-82m-weights/kokoro-v1_0-folded.safetensors")]
+    (testing "compile-kokoro-full-webgpu-buckets compiles fixed frame buckets [128 256 512] with all 459 weight bindings"
+      (let [opts (cond-> {:frame-buckets [128 256 512] :t-tok 32}
+                   (.isFile folded-f) (assoc :weights-path (.getPath folded-f)))
+            bundle (kokoro/compile-kokoro-full-webgpu-buckets opts)]
+        (is (= "clj-einsum:uop-webgpu" (:engine bundle)))
+        (is (= "Kokoro-82M" (:model bundle)))
+        (is (= [128 256 512] (vec (keys (:buckets bundle)))))
+        (doseq [b [128 256 512]]
+          (let [bk (get-in bundle [:buckets b])]
+            (is (= b (:f-frames bk)))
+            (is (= (+ (* 120 b) 1) (:l-har bk)))
+            (is (= (* 600 b) (:out-samples bk)))
+            (is (every? #(not (str/includes? (val %) "subgroup")) (:shaders bk)))))
+        (when (.isFile folded-f)
+          (is (= 459 (count (:weight-manifest bundle))))
+          (is (every? #(and (integer? (:offset %)) (pos? (:byte-length %)))
+                      (vals (:weight-manifest bundle)))))))
+    (when (.isFile folded-f)
+      (testing "export-kokoro-webgpu-bundle! writes valid self-contained JSON manifest"
+        (let [tmp-path "/tmp/kokoro-m5b-test-bundle.json"
+              res (kokoro/export-kokoro-webgpu-bundle!
+                   tmp-path
+                   {:t-tok 27 :f-frames 87 :weights-path (.getPath folded-f)})]
+          (try
+            (is (.isFile (io/file tmp-path)))
+            (is (pos? (:bytes res)))
+            (is (= 459 (:weight-count res)))
+            (is (pos? (:shader-count res)))
+            (finally
+              (.delete (io/file tmp-path)))))))))

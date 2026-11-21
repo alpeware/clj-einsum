@@ -12,7 +12,9 @@
    - `pcm-f32->wav-bytes`: 24 kHz 16-bit PCM RIFF/WAVE encoder
    - Full M4b end-to-end graph: CustomALBERT -> ProsodyPredictor -> TextEncoder -> Decoder/iSTFTNet
    - High-level API: `load-kokoro-weights!`, `load-voice-pack!`, `synthesize-speech!`."
-  (:require [einsum.core :as ein]
+  (:require [clojure.data.json :as json]
+            [clojure.java.io :as io]
+            [einsum.core :as ein]
             [einsum.models.kokoro-phonemizer :as phonemizer]
             [einsum.runtime.safetensors :as st]
             [einsum.uop.lower :as uop-lower]
@@ -1503,3 +1505,364 @@
        (finally
          (when own-cache?
            (close-kernel-cache! cache)))))))
+
+;; ---------------------------------------------------------------------------
+;; 10. M5b: Full 459-Tensor :uop-webgpu Graph Compiler & Bundle Exporter
+;; ---------------------------------------------------------------------------
+
+(defn read-safetensors-manifest
+  "Reads the JSON header of a `.safetensors` file (zero weight data copy) and returns
+   `{tensor-name {:offset long :byte-length long :shape [...] :dtype str}}`."
+  [safetensors-path]
+  (let [hdr (st/read-header safetensors-path)
+        data-base (+ 8 (long (:header-size hdr)))
+        meta-map (:metadata hdr)]
+    (into (sorted-map)
+          (for [[k info] meta-map
+                :when (not= k "__metadata__")]
+            (let [[off-start off-end] (or (get info "data_offsets") (:data_offsets info))
+                  sh (mapv long (or (get info "shape") (:shape info)))
+                  dt (str (or (get info "dtype") (:dtype info)))]
+              [k {:offset (+ data-base (long off-start))
+                  :byte-length (- (long off-end) (long off-start))
+                  :shape sh
+                  :dtype dt}])))))
+
+(defn kokoro-active-weight-keys
+  "Returns the exact sorted vector of all 457 active inference weight tensor keys
+   used by the full Kokoro-82M forward pass (all 459 folded tensors minus the 2
+   unused `bert.pooler.{weight,bias}` tensors)."
+  []
+  (let [bert-pfx "bert.encoder.albert_layer_groups.0.albert_layers.0."
+        bilstm-keys (fn [pfx]
+                      [(str pfx ".weight_ih_l0") (str pfx ".weight_hh_l0")
+                       (str pfx ".bias_ih_l0") (str pfx ".bias_hh_l0")
+                       (str pfx ".weight_ih_l0_reverse") (str pfx ".weight_hh_l0_reverse")
+                       (str pfx ".bias_ih_l0_reverse") (str pfx ".bias_hh_l0_reverse")])
+        adain-blk-keys (fn [pfx learned-sc? upsample?]
+                         (cond-> [(str pfx ".norm1.fc.weight") (str pfx ".norm1.fc.bias")
+                                  (str pfx ".conv1.weight") (str pfx ".conv1.bias")
+                                  (str pfx ".norm2.fc.weight") (str pfx ".norm2.fc.bias")
+                                  (str pfx ".conv2.weight") (str pfx ".conv2.bias")]
+                           learned-sc? (conj (str pfx ".conv1x1.weight"))
+                           upsample? (into [(str pfx ".pool.weight") (str pfx ".pool.bias")])))
+        resblock1-keys (fn [pfx]
+                         (vec
+                          (mapcat (fn [j]
+                                    [(str pfx ".adain1." j ".fc.weight")
+                                     (str pfx ".adain1." j ".fc.bias")
+                                     (str pfx ".alpha1." j)
+                                     (str pfx ".convs1." j ".weight")
+                                     (str pfx ".convs1." j ".bias")
+                                     (str pfx ".adain2." j ".fc.weight")
+                                     (str pfx ".adain2." j ".fc.bias")
+                                     (str pfx ".alpha2." j)
+                                     (str pfx ".convs2." j ".weight")
+                                     (str pfx ".convs2." j ".bias")])
+                                  (range 3))))]
+    (vec
+     (sort
+      (distinct
+       (concat
+        ;; Stage 1: CustomALBERT + bert_encoder
+        ["bert.embeddings.word_embeddings.weight"
+         "bert.embeddings.position_embeddings.weight"
+         "bert.embeddings.token_type_embeddings.weight"
+         "bert.embeddings.LayerNorm.weight"
+         "bert.embeddings.LayerNorm.bias"
+         "bert.encoder.embedding_hidden_mapping_in.weight"
+         "bert.encoder.embedding_hidden_mapping_in.bias"
+         (str bert-pfx "attention.query.weight") (str bert-pfx "attention.query.bias")
+         (str bert-pfx "attention.key.weight") (str bert-pfx "attention.key.bias")
+         (str bert-pfx "attention.value.weight") (str bert-pfx "attention.value.bias")
+         (str bert-pfx "attention.dense.weight") (str bert-pfx "attention.dense.bias")
+         (str bert-pfx "attention.LayerNorm.weight") (str bert-pfx "attention.LayerNorm.bias")
+         (str bert-pfx "ffn.weight") (str bert-pfx "ffn.bias")
+         (str bert-pfx "ffn_output.weight") (str bert-pfx "ffn_output.bias")
+         (str bert-pfx "full_layer_layer_norm.weight") (str bert-pfx "full_layer_layer_norm.bias")
+         "bert_encoder.weight" "bert_encoder.bias"]
+        ;; Stage 2: ProsodyPredictor
+        (mapcat (fn [i]
+                  (concat (bilstm-keys (str "predictor.text_encoder.lstms." (* 2 i)))
+                          [(str "predictor.text_encoder.lstms." (inc (* 2 i)) ".fc.weight")
+                           (str "predictor.text_encoder.lstms." (inc (* 2 i)) ".fc.bias")]))
+                (range 3))
+        (bilstm-keys "predictor.lstm")
+        ["predictor.duration_proj.linear_layer.weight"
+         "predictor.duration_proj.linear_layer.bias"]
+        (bilstm-keys "predictor.shared")
+        (adain-blk-keys "predictor.F0.0" false false)
+        (adain-blk-keys "predictor.F0.1" true true)
+        (adain-blk-keys "predictor.F0.2" false false)
+        ["predictor.F0_proj.weight" "predictor.F0_proj.bias"]
+        (adain-blk-keys "predictor.N.0" false false)
+        (adain-blk-keys "predictor.N.1" true true)
+        (adain-blk-keys "predictor.N.2" false false)
+        ["predictor.N_proj.weight" "predictor.N_proj.bias"]
+        ;; Stage 3: TextEncoder
+        ["text_encoder.embedding.weight"]
+        (mapcat (fn [i]
+                  [(str "text_encoder.cnn." i ".0.weight")
+                   (str "text_encoder.cnn." i ".0.bias")
+                   (str "text_encoder.cnn." i ".1.gamma")
+                   (str "text_encoder.cnn." i ".1.beta")])
+                (range 3))
+        (bilstm-keys "text_encoder.lstm")
+        ;; Stage 4: Decoder + iSTFTNet Generator
+        ["decoder.F0_conv.weight" "decoder.F0_conv.bias"
+         "decoder.N_conv.weight" "decoder.N_conv.bias"
+         "decoder.asr_res.0.weight" "decoder.asr_res.0.bias"]
+        (adain-blk-keys "decoder.encode" true false)
+        (adain-blk-keys "decoder.decode.0" true false)
+        (adain-blk-keys "decoder.decode.1" true false)
+        (adain-blk-keys "decoder.decode.2" true false)
+        (adain-blk-keys "decoder.decode.3" true true)
+        ["decoder.generator.m_source.l_linear.weight"
+         "decoder.generator.m_source.l_linear.bias"
+         "decoder.generator.noise_convs.0.weight" "decoder.generator.noise_convs.0.bias"
+         "decoder.generator.noise_convs.1.weight" "decoder.generator.noise_convs.1.bias"
+         "decoder.generator.ups.0.weight" "decoder.generator.ups.0.bias"
+         "decoder.generator.ups.1.weight" "decoder.generator.ups.1.bias"
+         "decoder.generator.conv_post.weight" "decoder.generator.conv_post.bias"]
+        (resblock1-keys "decoder.generator.noise_res.0")
+        (resblock1-keys "decoder.generator.noise_res.1")
+        (mapcat #(resblock1-keys (str "decoder.generator.resblocks." %)) (range 6))))))))
+
+(defn- compile-uop-template->wgsl
+  "Compiles a single UOp AST template into deduplicated WGSL shader(s) + multi-step
+   WebGPU dispatch plan, using 64-thread workgroups for non-reduction kernels >= 64
+   elements so Intel/AMD/Apple WebGPU adapters maximize SIMD occupancy."
+  [shaders-atom template-name in-spec ast out-vars]
+  (let [g (uop-lower/ast->uop-graph template-name in-spec ast out-vars)
+        sched (schedule/schedule-graph g)
+        steps
+        (mapv (fn [k]
+                (let [ok0 (opt/optimize-kernel k {:target :rocm})
+                      out-sz (long (get-in ok0 [:rangeified :out-size] 0))
+                      ok (if (and (not (:has-group? ok0)) (>= out-sz 64))
+                           (assoc ok0 :local-size [64 1 1])
+                           ok0)
+                      w (render/render-wgsl ok)
+                      skey (:kernel-hash w)]
+                  (swap! shaders-atom assoc skey (:source w))
+                  {:name (:fn-name w)
+                   :shader-key skey
+                   :buffer-slots (:buffer-slots w)
+                   :grid (:global-size w)
+                   :local (:local-size w)}))
+              (:kernels sched))
+        bufs (into (sorted-map)
+                   (for [[slot {:keys [name dtype shape size role]}] (:buffers sched)]
+                     [slot {:name (clojure.core/name name)
+                            :dtype (clojure.core/name dtype)
+                            :shape shape
+                            :size (long size)
+                            :role (clojure.core/name role)}]))]
+    {:template template-name
+     :invar-slots (into {} (for [[k v] (:invar-slots sched)] [(clojure.core/name k) v]))
+     :output-slots (into {} (for [[k v] (:output-slots sched)] [(clojure.core/name k) v]))
+     :buffers bufs
+     :steps steps}))
+
+(defn- linear-template-spec [rows in-dim out-dim]
+  {:name (str "linear_" rows "_" in-dim "_" out-dim)
+   :in-spec [[:X [:tensor [rows in-dim] :f32]]
+             [:W [:tensor [out-dim in-dim] :f32]]
+             [:B [:tensor [out-dim] :f32]]]
+   :ast [:block {:name :linear}
+         [:= [:P :t :o] [:X :t :i] [:W :o :i]]
+         [:= [:Y :t :o] [:P :t :o]]
+         [:= [:Y :t :o] [:B :o]]]
+   :outs [:Y]})
+
+(defn- conv1d-template-spec [c-in c-out t-in k stride padding dilation groups has-bias?]
+  (let [c-in-g (quot (long c-in) (long groups))]
+    {:name (str "conv1d_" c-in "_" c-out "_" t-in "_k" k "_s" stride "_p" padding "_d" dilation "_g" groups (if has-bias? "_b" "_nb"))
+     :in-spec (if has-bias?
+                [[:X [:tensor [1 c-in t-in] :f32]]
+                 [:W [:tensor [c-out c-in-g k] :f32]]
+                 [:B [:tensor [c-out] :f32]]]
+                [[:X [:tensor [1 c-in t-in] :f32]]
+                 [:W [:tensor [c-out c-in-g k] :f32]]])
+     :ast (if has-bias?
+            [:steps [:conv1d [:Y :b :co :to] [:X :b :ci :ti] [:W :co :cig :k] [:B :co]
+                     {:stride stride :padding padding :dilation dilation :groups groups}]]
+            [:steps [:conv1d [:Y :b :co :to] [:X :b :ci :ti] [:W :co :cig :k]
+                     {:stride stride :padding padding :dilation dilation :groups groups}]])
+     :outs [:Y]}))
+
+(defn- convt1d-template-spec [c-in c-out t-in k stride padding out-pad dilation groups has-bias?]
+  (let [c-out-g (quot (long c-out) (long groups))]
+    {:name (str "convt1d_" c-in "_" c-out "_" t-in "_k" k "_s" stride "_p" padding "_op" out-pad "_g" groups (if has-bias? "_b" "_nb"))
+     :in-spec (if has-bias?
+                [[:X [:tensor [1 c-in t-in] :f32]]
+                 [:W [:tensor [c-in c-out-g k] :f32]]
+                 [:B [:tensor [c-out] :f32]]]
+                [[:X [:tensor [1 c-in t-in] :f32]]
+                 [:W [:tensor [c-in c-out-g k] :f32]]])
+     :ast (if has-bias?
+            [:steps [:conv-transpose1d [:Y :b :co :to] [:X :b :ci :ti] [:W :ci :cog :k] [:B :co]
+                     {:stride stride :padding padding :output-padding out-pad :dilation dilation :groups groups}]]
+            [:steps [:conv-transpose1d [:Y :b :co :to] [:X :b :ci :ti] [:W :ci :cog :k]
+                     {:stride stride :padding padding :output-padding out-pad :dilation dilation :groups groups}]])
+     :outs [:Y]}))
+
+(defn- adain1d-template-spec [c t]
+  {:name (str "adain1d_" c "_" t)
+   :in-spec [[:X [:tensor [1 c t] :f32]]
+             [:G [:tensor [1 c] :f32]]
+             [:B [:tensor [1 c] :f32]]]
+   :ast (adain1d-ast :Y :X :G :B {:eps 1e-5})
+   :outs [:Y]})
+
+(defn compile-kokoro-full-webgpu-graph
+  "Compiles the full 459-tensor Kokoro-82M graph stages (`bert` 12 shared layers +
+   `bert_encoder`, `text_encoder` Conv1d+BiLSTM, `predictor` Duration/F0/N,
+   `decoder` AdaIN-ResBlocks + `generator` Upsample ConvTranspose1d + 6x AdaINResBlock1
+   + `conv_post` + `CustomSTFT`) into self-contained, subgroup-free `:uop-webgpu` WGSL
+   shaders, kernel dispatch templates, and weight-offset manifests for `(t-tok, f-frames)`."
+  [{:keys [t-tok f-frames weights-path]
+    :or {t-tok 32 f-frames 128}}]
+  (let [t (long t-tok)
+        f (long f-frames)
+        f2 (* 2 f)
+        l0 (* 20 f)
+        l1 (+ (* 120 f) 1)
+        out-samples (* 600 f)
+        shaders-atom (atom (sorted-map))
+        specs (concat
+               ;; Linear projections (ALBERT + bert_encoder + duration_proj + all 6 BiLSTM input projs)
+               [(linear-template-spec t 128 768)
+                (linear-template-spec t 768 768)
+                (linear-template-spec t 768 2048)
+                (linear-template-spec t 2048 768)
+                (linear-template-spec t 768 512)
+                (linear-template-spec t 512 50)
+                (linear-template-spec t 640 1024)
+                (linear-template-spec t 512 1024)
+                (linear-template-spec f 640 1024)]
+               ;; LSTM cell step (H=256, shared across all 6 BiLSTMs)
+               [{:name "lstm_cell_256"
+                 :in-spec [[:Pre_t [:tensor [1024] :f32]]
+                           [:H_prev [:tensor [256] :f32]]
+                           [:C_prev [:tensor [256] :f32]]
+                           [:W_hh [:tensor [1024 256] :f32]]]
+                 :ast (lstm-cell-step-ast 256)
+                 :outs [:H_new :C_new]}]
+               ;; Conv1d (TextEncoder + Predictor F0/N + Decoder + Generator)
+               [(conv1d-template-spec 512 512 t 5 1 2 1 1 true)
+                (conv1d-template-spec 512 512 f 3 1 1 1 1 true)
+                (conv1d-template-spec 512 256 f2 3 1 1 1 1 true)
+                (conv1d-template-spec 512 256 f2 1 1 0 1 1 false)
+                (conv1d-template-spec 256 256 f2 3 1 1 1 1 true)
+                (conv1d-template-spec 256 1 f2 1 1 0 1 1 true)
+                (conv1d-template-spec 1 1 f2 3 2 1 1 1 true)
+                (conv1d-template-spec 512 64 f 1 1 0 1 1 true)
+                (conv1d-template-spec 514 1024 f 3 1 1 1 1 true)
+                (conv1d-template-spec 514 1024 f 1 1 0 1 1 false)
+                (conv1d-template-spec 1024 1024 f 3 1 1 1 1 true)
+                (conv1d-template-spec 1090 1024 f 3 1 1 1 1 true)
+                (conv1d-template-spec 1090 1024 f 1 1 0 1 1 false)
+                (conv1d-template-spec 1090 512 f2 3 1 1 1 1 true)
+                (conv1d-template-spec 1090 512 f2 1 1 0 1 1 false)
+                (conv1d-template-spec 512 512 f2 3 1 1 1 1 true)
+                (conv1d-template-spec 22 256 l1 12 6 3 1 1 true)
+                (conv1d-template-spec 256 256 l0 3 1 1 1 1 true)
+                (conv1d-template-spec 256 256 l0 3 1 3 3 1 true)
+                (conv1d-template-spec 256 256 l0 3 1 5 5 1 true)
+                (conv1d-template-spec 256 256 l0 7 1 3 1 1 true)
+                (conv1d-template-spec 256 256 l0 7 1 9 3 1 true)
+                (conv1d-template-spec 256 256 l0 7 1 15 5 1 true)
+                (conv1d-template-spec 256 256 l0 11 1 5 1 1 true)
+                (conv1d-template-spec 256 256 l0 11 1 15 3 1 true)
+                (conv1d-template-spec 256 256 l0 11 1 25 5 1 true)
+                (conv1d-template-spec 22 128 l1 1 1 0 1 1 true)
+                (conv1d-template-spec 128 128 l1 3 1 1 1 1 true)
+                (conv1d-template-spec 128 128 l1 3 1 3 3 1 true)
+                (conv1d-template-spec 128 128 l1 3 1 5 5 1 true)
+                (conv1d-template-spec 128 128 l1 7 1 3 1 1 true)
+                (conv1d-template-spec 128 128 l1 7 1 9 3 1 true)
+                (conv1d-template-spec 128 128 l1 7 1 15 5 1 true)
+                (conv1d-template-spec 128 128 l1 11 1 5 1 1 true)
+                (conv1d-template-spec 128 128 l1 11 1 15 3 1 true)
+                (conv1d-template-spec 128 128 l1 11 1 25 5 1 true)
+                (conv1d-template-spec 128 22 l1 7 1 3 1 1 true)]
+               ;; ConvTranspose1d (pool upsamples + generator ups.0/ups.1 + CustomSTFT inverse)
+               [(convt1d-template-spec 512 512 f 3 2 1 1 1 512 true)
+                (convt1d-template-spec 1090 1090 f 3 2 1 1 1 1090 true)
+                (convt1d-template-spec 512 256 f2 20 10 5 0 1 1 true)
+                (convt1d-template-spec 256 128 l0 12 6 3 0 1 1 true)
+                (convt1d-template-spec 22 1 l1 20 5 10 0 1 1 false)]
+               ;; AdaIN1d (InstanceNorm1d + style affine across Predictor, Decoder, Generator)
+               [(adain1d-template-spec 512 f)
+                (adain1d-template-spec 256 f2)
+                (adain1d-template-spec 514 f)
+                (adain1d-template-spec 1024 f)
+                (adain1d-template-spec 1090 f)
+                (adain1d-template-spec 512 f2)
+                (adain1d-template-spec 256 l0)
+                (adain1d-template-spec 128 l1)])
+        kernels (into (sorted-map)
+                      (for [{:keys [name in-spec ast outs]} specs]
+                        [name (compile-uop-template->wgsl shaders-atom name in-spec ast outs)]))
+        dispatches (vec (mapcat :steps (vals kernels)))
+        active-weights (kokoro-active-weight-keys)
+        weight-manifest (when weights-path
+                          (let [m (read-safetensors-manifest weights-path)]
+                            (doseq [wk active-weights]
+                              (when-not (contains? m wk)
+                                (throw (ex-info (str "Missing Kokoro weight in safetensors: " wk)
+                                                {:key wk :weights-path weights-path}))))
+                            m))]
+    (cond-> {:engine "clj-einsum:uop-webgpu"
+             :model "Kokoro-82M"
+             :t-tok t
+             :f-frames f
+             :l0 l0
+             :l-har l1
+             :out-samples out-samples
+             :n-fft 20
+             :hop-length 5
+             :sample-rate 24000
+             :shaders @shaders-atom
+             :kernels kernels
+             :dispatches dispatches
+             :active-weight-keys active-weights}
+      weight-manifest (assoc :weight-manifest weight-manifest))))
+
+(defn compile-kokoro-full-webgpu-buckets
+  "Pre-compiles full 459-tensor Kokoro-82M `:uop-webgpu` WGSL bundles for fixed
+   `frame-buckets` (default `[128 256 512]`), with a shared top-level `:weight-manifest`
+   resolved against `weights-path` when supplied."
+  ([] (compile-kokoro-full-webgpu-buckets {}))
+  ([{:keys [frame-buckets t-tok weights-path]
+     :or {frame-buckets [128 256 512] t-tok 32}}]
+   (let [weight-manifest (when weights-path (read-safetensors-manifest weights-path))
+         buckets (into (sorted-map)
+                       (for [b frame-buckets]
+                         [b (compile-kokoro-full-webgpu-graph {:t-tok t-tok :f-frames b})]))]
+     (cond-> {:engine "clj-einsum:uop-webgpu"
+              :model "Kokoro-82M"
+              :t-tok (long t-tok)
+              :frame-buckets (vec frame-buckets)
+              :buckets buckets}
+       weight-manifest (assoc :weight-manifest weight-manifest)))))
+
+(defn export-kokoro-webgpu-bundle!
+  "Compiles and exports a self-contained Kokoro-82M `:uop-webgpu` JSON manifest to `out-path`."
+  [out-path opts]
+  (let [bundle (if (:frame-buckets opts)
+                 (compile-kokoro-full-webgpu-buckets opts)
+                 (compile-kokoro-full-webgpu-graph opts))
+        json-str (json/write-str bundle)
+        bs (.getBytes json-str "UTF-8")
+        f (io/file out-path)]
+    (when-let [parent (.getParentFile f)]
+      (.mkdirs parent))
+    (spit f json-str)
+    {:path (.getAbsolutePath f)
+     :bytes (alength bs)
+     :shader-count (if (:buckets bundle)
+                     (reduce + 0 (map #(count (:shaders %)) (vals (:buckets bundle))))
+                     (count (:shaders bundle)))
+     :weight-count (count (:weight-manifest bundle))}))
