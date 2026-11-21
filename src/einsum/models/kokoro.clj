@@ -9,8 +9,14 @@
    - `run-custom-istft!`: Kokoro `CustomSTFT` inverse (`n_fft=20, hop_length=5`) via `:conv-transpose1d`
      with precomputed `[22, 1, 20]` Hann-windowed DFT basis + squared-Hann overlap-add normalization
    - `pcm-f32->wav-bytes`: 24 kHz 16-bit PCM RIFF/WAVE encoder."
-  (:require [einsum.core :as ein])
-  (:import [java.nio ByteBuffer ByteOrder]))
+  (:require [einsum.core :as ein]
+            [einsum.runtime.safetensors :as st]
+            [einsum.uop.lower :as uop-lower]
+            [einsum.uop.opt :as opt]
+            [einsum.uop.render :as render]
+            [einsum.uop.schedule :as schedule])
+  (:import [java.lang.foreign Arena MemorySegment ValueLayout]
+           [java.nio ByteBuffer ByteOrder]))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Weight-Norm Folding (PyTorch `torch.nn.utils.weight_norm`)
@@ -302,3 +308,118 @@
             s16 (short (Math/round (* clamped 32767.0)))]
         (.putShort bb s16)))
     (.array bb)))
+
+;; ---------------------------------------------------------------------------
+;; 6. M2b: Zero-Copy Safetensors Loading & Real Kokoro-82M Config
+;; ---------------------------------------------------------------------------
+
+(def kokoro-v1-config
+  "Exact architecture constants from `hexgrad/Kokoro-82M` `config.json`."
+  {:n-token 178
+   :hidden-dim 512
+   :style-dim 128
+   :text-encoder-kernel-size 5
+   :upsample-rates [10 6]
+   :upsample-kernel-sizes [20 12]
+   :resblock-kernel-sizes [3 7 11]
+   :resblock-dilation-sizes [[1 3 5] [1 3 5] [1 3 5]]
+   :n-fft 20
+   :hop-length 5
+   :sample-rate 24000})
+
+(defn read-safetensors-f32
+  "Reads selected `tensor-names` (or all F32 tensors if `tensor-names` is nil) from a
+   `.safetensors` file via Panama FFM zero-copy mmap. Returns `{name {:shape [...] :data float-array}}`."
+  ([file-path]
+   (read-safetensors-f32 file-path nil))
+  ([file-path tensor-names]
+   (with-open [arena (Arena/ofConfined)]
+     (let [mapped (st/map-safetensors-weights file-path arena)
+           hdr (:header mapped)
+           keys-to-load (if tensor-names
+                          (vec tensor-names)
+                          (vec (remove #(= "__metadata__" %) (keys hdr))))]
+       (into {}
+             (for [k keys-to-load
+                   :let [info (get hdr k)]
+                   :when (and info (= "F32" (get info "dtype")))]
+               (let [sh (mapv long (get info "shape"))
+                     ^MemorySegment seg (st/get-tensor-slice mapped k)
+                     n (long (reduce * 1 sh))
+                     arr (float-array n)]
+                 (dotimes [i n]
+                   (aset arr i (.get seg ValueLayout/JAVA_FLOAT_UNALIGNED (* 4 (long i)))))
+                 [k {:shape sh :data arr}])))))))
+
+;; ---------------------------------------------------------------------------
+;; 7. M3: Bucketed :uop-webgpu Compilation (L_frames in {128, 256, 512, 1024})
+;; ---------------------------------------------------------------------------
+
+(def ^:const FRAME-BUCKETS
+  "Fixed L_frames buckets eliminating dynamic WGSL shader recompilation in browser WebGPU."
+  [128 256 512 1024])
+
+(defn select-frame-bucket
+  "Returns the smallest fixed `L_frames` bucket `>= n-frames` from `FRAME-BUCKETS`,
+   or `nil` if `n-frames > 1024` (requiring sentence chunking)."
+  [n-frames]
+  (let [n (long n-frames)]
+    (some #(when (>= (long %) n) (long %)) FRAME-BUCKETS)))
+
+(defn pad-frames-to-bucket
+  "Zero-pads a `[C, L_frames]` flat float-array along the time axis to `[C, bucket-frames]`."
+  ^floats [^floats data c l-frames bucket-frames]
+  (let [c (long c)
+        l (long l-frames)
+        b (long bucket-frames)
+        out (float-array (* c b))]
+    (dotimes [ci c]
+      (System/arraycopy data (* ci l) out (* ci b) l))
+    out))
+
+(defn istft-output-length
+  "Exact output PCM sample count for `frames` spectrogram frames (`n_fft=20, hop=5`)."
+  [frames {:keys [n-fft hop-length] :or {n-fft 20 hop-length 5}}]
+  (let [pad (quot (long n-fft) 2)]
+    (+ (* (dec (long frames)) (long hop-length)) (- (* 2 pad)) (long n-fft))))
+
+(defn trim-waveform-from-bucket
+  "Trims a bucket-padded 24 kHz waveform back to the exact sample count for `orig-frames`."
+  ^floats [^floats padded-wave orig-frames opts]
+  (let [exact-len (min (alength padded-wave) (long (istft-output-length orig-frames opts)))
+        out (float-array exact-len)]
+    (System/arraycopy padded-wave 0 out 0 exact-len)
+    out))
+
+(defn compile-kokoro-webgpu-buckets
+  "Pre-compiles the 4 fixed-size `L_frames` (`128, 256, 512, 1024`) `:uop-webgpu` WGSL
+   shader bundles for Kokoro-82M's `CustomSTFT` inverse (`ConvTranspose1d`, `c_in=22, c_out=1, k=20, stride=5`)."
+  []
+  (let [n-fft 20
+        hop 5
+        pad (quot n-fft 2)
+        c-in 22]
+    {:engine "clj-einsum:uop-webgpu"
+     :model "Kokoro-82M"
+     :n-fft n-fft
+     :hop-length hop
+     :buckets
+     (into (sorted-map)
+           (for [b FRAME-BUCKETS]
+             (let [in-spec [[:Spec [:tensor [1 c-in b] :f32]]
+                            [:Basis [:tensor [c-in 1 n-fft] :f32]]]
+                   ast [:steps
+                        [:conv-transpose1d [:Wave :b :c :t] [:Spec :b :ci :f] [:Basis :ci :c :k]
+                         {:stride hop :padding pad :output-padding 0 :dilation 1 :groups 1}]]
+                   uop-graph (uop-lower/ast->uop-graph (str "kokoro_istft_b" b) in-spec ast [:Wave])
+                   sched (schedule/schedule-graph uop-graph)
+                   k0 (first (:kernels sched))
+                   wgsl (render/render-wgsl (opt/optimize-kernel k0 {:target :rocm}))]
+               [b {:l-frames b
+                   :out-samples (istft-output-length b {:n-fft n-fft :hop-length hop})
+                   :target (:target wgsl)
+                   :entry-point (:entry-point wgsl)
+                   :workgroup-size (:workgroup-size wgsl)
+                   :grid (:grid wgsl)
+                   :source-bytes (count (.getBytes ^String (:source wgsl) "UTF-8"))
+                   :source (:source wgsl)}])))}))

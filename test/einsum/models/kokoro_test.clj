@@ -8,7 +8,8 @@
    - `SineGen` (hn-NSF harmonic excitation from F0)
    - `CustomSTFT` inverse (`n_fft=20, hop_length=5` via `:conv-transpose1d` + Hann overlap-add)
    - End-to-end Kokoro iSTFTNet generator -> 24 kHz PCM WAV + WGSL shader verification."
-  (:require [clojure.string :as str]
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [clojure.test.check.clojure-test :refer [defspec]]
             [clojure.test.check.generators :as gen]
@@ -197,3 +198,108 @@
       (is (= "WAVE" (String. ^bytes wav-bytes 8 4 "US-ASCII")))
       (is (= :webgpu (:target wgsl)))
       (is (str/includes? (:source wgsl) "@compute @workgroup_size(")))))
+
+(defspec ^{:doc "M3 frame bucketing selects monotonic 128/256/512/1024 buckets and pad/trim preserves exact values."}
+  prop-m3-frame-bucket-pad-trim
+  30
+  (prop/for-all [c (gen/elements [2 8 22])
+                 l-frames (gen/choose 4 300)]
+                (let [b (kokoro/select-frame-bucket l-frames)
+                      src (float-array (map float (range (* c l-frames))))
+                      padded (kokoro/pad-frames-to-bucket src c l-frames b)
+                      ok-prefix? (every? true?
+                                         (for [ci (range c)
+                                               ti (range l-frames)]
+                                           (== (aget src (+ (* ci l-frames) ti))
+                                               (aget padded (+ (* ci b) ti)))))
+                      ok-zeros? (every? true?
+                                        (for [ci (range c)
+                                              ti (range l-frames b)]
+                                          (== 0.0 (double (aget padded (+ (* ci b) ti))))))]
+                  (and (some? b)
+                       (>= b l-frames)
+                       (= (* c b) (alength padded))
+                       ok-prefix?
+                       ok-zeros?))))
+
+(deftest test-m3-bucketed-webgpu-shader-bundles
+  (testing "All 4 L_frames buckets (128/256/512/1024) compile cleanly to core WGSL with zero subgroup extensions"
+    (let [bundles (kokoro/compile-kokoro-webgpu-buckets)]
+      (is (= [128 256 512 1024] (vec (keys (:buckets bundles)))))
+      (doseq [[b info] (:buckets bundles)]
+        (is (= b (:l-frames info)))
+        (is (= :webgpu (:target info)))
+        (is (str/includes? (:source info) "@compute @workgroup_size("))
+        (is (not (str/includes? (:source info) "enable subgroups;")))))))
+
+(deftest test-m2b-real-kokoro-82m-weights-pytorch-parity
+  (let [folded-f (io/file "/tmp/kokoro-82m-weights/kokoro-v1_0-folded.safetensors")
+        golden-f (io/file "/tmp/kokoro-82m-weights/kokoro-real-weights-golden.safetensors")]
+    (when (and (.isFile folded-f) (.isFile golden-f))
+      (testing "Real Kokoro-82M folded safetensors match PyTorch outputs to < 1e-4 on :uop-cpu"
+        (let [weights (kokoro/read-safetensors-f32 (.getPath folded-f)
+                                                   ["text_encoder.cnn.0.0.weight"
+                                                    "text_encoder.cnn.0.0.bias"
+                                                    "decoder.generator.ups.0.weight"
+                                                    "decoder.generator.ups.0.bias"
+                                                    "text_encoder.lstm.weight_ih_l0"
+                                                    "text_encoder.lstm.weight_hh_l0"
+                                                    "text_encoder.lstm.bias_ih_l0"
+                                                    "text_encoder.lstm.bias_hh_l0"
+                                                    "text_encoder.lstm.weight_ih_l0_reverse"
+                                                    "text_encoder.lstm.weight_hh_l0_reverse"
+                                                    "text_encoder.lstm.bias_ih_l0_reverse"
+                                                    "text_encoder.lstm.bias_hh_l0_reverse"])
+              golden (kokoro/read-safetensors-f32 (.getPath golden-f))
+              ctx (ein/init-backend! :uop-cpu {:quiet? true})]
+          ;; 1. Real TextEncoder Conv1d [512, 512, 5]
+          (let [{x-sh :shape x-data :data} (get golden "text_enc_emb_in")
+                {ref-sh :shape ref-data :data} (get golden "text_enc_conv0_out")
+                w-data (:data (get weights "text_encoder.cnn.0.0.weight"))
+                b-data (:data (get weights "text_encoder.cnn.0.0.bias"))
+                out-n (reduce * 1 ref-sh)
+                ast [:steps [:conv1d [:Y :b :co :to] [:X :b :ci :ti] [:W :co :ci :k] [:B :co]
+                             {:stride 1 :padding 2 :dilation 1 :groups 1}]]
+                in-spec [[:X [:tensor x-sh :f32]]
+                         [:W [:tensor [512 512 5] :f32]]
+                         [:B [:tensor [512] :f32]]]]
+            (with-open [kern (ein/compile-kernel ctx "kokoro_real_conv0" ast {:in in-spec :out [:Y]})]
+              (let [actual (ein/to-host-slice (kern [x-data w-data b-data]) 0 out-n out-n)
+                    diff (max-abs-diff ref-data actual)]
+                (println (format "[M2b real-weight parity] text_encoder.cnn.0.0 max |Δ| = %.2e" diff))
+                (is (< diff 1e-4)))))
+
+          ;; 2. Real Decoder Generator Upsample0 ConvTranspose1d [512, 256, 20] stride=10, pad=5
+          (let [{x-sh :shape x-data :data} (get golden "gen_up0_in")
+                {ref-sh :shape ref-data :data} (get golden "gen_up0_out")
+                w-data (:data (get weights "decoder.generator.ups.0.weight"))
+                b-data (:data (get weights "decoder.generator.ups.0.bias"))
+                out-n (reduce * 1 ref-sh)
+                ast [:steps [:conv-transpose1d [:Y :b :co :to] [:X :b :ci :ti] [:W :ci :co :k] [:B :co]
+                             {:stride 10 :padding 5 :output-padding 0 :dilation 1 :groups 1}]]
+                in-spec [[:X [:tensor x-sh :f32]]
+                         [:W [:tensor [512 256 20] :f32]]
+                         [:B [:tensor [256] :f32]]]]
+            (with-open [kern (ein/compile-kernel ctx "kokoro_real_up0" ast {:in in-spec :out [:Y]})]
+              (let [actual (ein/to-host-slice (kern [x-data w-data b-data]) 0 out-n out-n)
+                    diff (max-abs-diff ref-data actual)]
+                (println (format "[M2b real-weight parity] decoder.generator.ups.0 max |Δ| = %.2e" diff))
+                (is (< diff 1e-4)))))
+
+          ;; 3. Real TextEncoder BiLSTM (512 -> 256x2)
+          (let [{x-sh :shape x-data :data} (get golden "lstm_in")
+                {ref-data :data} (get golden "lstm_out")
+                actual (kokoro/run-bilstm!
+                        ctx {:t (first x-sh) :in-dim 512 :hidden-dim 256}
+                        {:x x-data
+                         :w-ih-f (:data (get weights "text_encoder.lstm.weight_ih_l0"))
+                         :w-hh-f (:data (get weights "text_encoder.lstm.weight_hh_l0"))
+                         :b-ih-f (:data (get weights "text_encoder.lstm.bias_ih_l0"))
+                         :b-hh-f (:data (get weights "text_encoder.lstm.bias_hh_l0"))
+                         :w-ih-b (:data (get weights "text_encoder.lstm.weight_ih_l0_reverse"))
+                         :w-hh-b (:data (get weights "text_encoder.lstm.weight_hh_l0_reverse"))
+                         :b-ih-b (:data (get weights "text_encoder.lstm.bias_ih_l0_reverse"))
+                         :b-hh-b (:data (get weights "text_encoder.lstm.bias_hh_l0_reverse"))})
+                diff (max-abs-diff ref-data actual)]
+            (println (format "[M2b real-weight parity] text_encoder.lstm (512->256x2) max |Δ| = %.2e" diff))
+            (is (< diff 1e-4))))))))
