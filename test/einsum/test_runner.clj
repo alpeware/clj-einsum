@@ -46,6 +46,7 @@
             [einsum.models.gemma3-test]
             [einsum.models.gemma4-test]
             [einsum.models.gpt2-test]
+            [einsum.models.kokoro-test]
             [einsum.models.predicate-invention-test]
             [einsum.models.smollm-test]
             [einsum.models.tl-block-test]
@@ -82,6 +83,7 @@
             [einsum.uop.beam-test]
             [einsum.uop.rangeify-test]
             [einsum.uop.render-test]
+            [einsum.uop.conv1d-test]
             [einsum.uop.wgsl-render-test]
             [einsum.uop.runtime-test]
             [einsum.uop.schedule-test]
@@ -140,6 +142,7 @@
    'einsum.uop.beam-test
    'einsum.uop.rangeify-test
    'einsum.uop.render-test
+   'einsum.uop.conv1d-test
    'einsum.uop.wgsl-render-test
    'einsum.uop.runtime-test
    'einsum.uop.schedule-test
@@ -191,6 +194,7 @@
    'einsum.models.gemma3-test
    'einsum.models.gemma4-test
    'einsum.models.gpt2-test
+   'einsum.models.kokoro-test
    'einsum.models.smollm-test
    'einsum.models.tl-block-test
    'einsum.models.tl-nano-test
