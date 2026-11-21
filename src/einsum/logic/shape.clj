@@ -72,6 +72,40 @@
                          first-body-shape))]
          (assoc known-shapes head-name (vec shape)))
 
+       (= (first eqn) :conv1d)
+       (let [head (ast/head eqn)
+             head-name (if (vector? head) (first head) head)
+             attrs (ast/attrs eqn)
+             body (ast/body-terms eqn)
+             [b _c-in t-in] (get known-shapes (first (first body)))
+             [c-out _c-in-g k] (get known-shapes (first (second body)))
+             stride (long (or (:stride attrs) 1))
+             padding (long (or (:padding attrs) 0))
+             dilation (long (or (:dilation attrs) 1))
+             k-eff (inc (* (dec (long k)) dilation))
+             t-out (inc (quot (- (+ (long t-in) (* 2 padding)) k-eff) stride))]
+         (assoc known-shapes head-name (vec (or (:shape attrs) [b c-out t-out]))))
+
+       (= (first eqn) :conv-transpose1d)
+       (let [head (ast/head eqn)
+             head-name (if (vector? head) (first head) head)
+             attrs (ast/attrs eqn)
+             body (ast/body-terms eqn)
+             [b _c-in t-in] (get known-shapes (first (first body)))
+             [_c-in-w c-out-g k] (get known-shapes (first (second body)))
+             groups (long (or (:groups attrs) 1))
+             c-out (* (long c-out-g) groups)
+             stride (long (or (:stride attrs) 1))
+             padding (long (or (:padding attrs) 0))
+             out-pad (long (or (:output-padding attrs) (:output_padding attrs) 0))
+             dilation (long (or (:dilation attrs) 1))
+             t-out (+ (* (dec (long t-in)) stride)
+                      (- (* 2 padding))
+                      (* dilation (dec (long k)))
+                      out-pad
+                      1)]
+         (assoc known-shapes head-name (vec (or (:shape attrs) [b c-out t-out]))))
+
        (= (first eqn) :quip-dequant)
        (let [head (ast/head eqn)
              head-name (if (vector? head) (first head) head)

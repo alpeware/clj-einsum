@@ -741,6 +741,128 @@
             out (uop/uop-permute out-trans [0 2 1 3])]
         (if out-shape (uop/uop-reshape out (vec out-shape)) out)))))
 
+;; -----------------------------------------------------------------------------
+;; 5b. 1D Convolution & Transposed 1D Convolution in Pure Movement + Reduce UOps
+;; -----------------------------------------------------------------------------
+
+(defn- pool1d-uop
+  "Zero-copy Tinygrad-style 1D im2col windowing in pure Movement UOps.
+   Maps `x-pad` `[B, C, T_pad]` -> `[B, C, K, T_out]` where
+   `out[b, c, k, t] = x-pad[b, c, t * stride + k * dilation]`."
+  [x-pad k stride dilation t-out]
+  (let [[b c t-pad] (:shape x-pad)
+        k (long k)
+        stride (long stride)
+        dilation (long dilation)
+        t-out (long t-out)
+        t-pad (long t-pad)
+        m (max t-pad (* t-out stride))
+        x-m (if (> m t-pad)
+              (uop/uop-pad x-pad [[0 0] [0 0] [0 (- m t-pad)]])
+              x-pad)
+        x-win (if (== 1 k)
+                (uop/uop-reshape x-m [b c 1 m])
+                (-> x-m
+                    (uop/uop-reshape [b c 1 m])
+                    (uop/uop-expand [b c k m])
+                    (uop/uop-reshape [b c (* k m)])
+                    (uop/uop-pad [[0 0] [0 0] [0 (* k dilation)]])
+                    (uop/uop-reshape [b c k (+ m dilation)])))
+        x-shrunk (uop/uop-shrink x-win [[0 b] [0 c] [0 k] [0 (* t-out stride)]])]
+    (if (== 1 stride)
+      x-shrunk
+      (-> x-shrunk
+          (uop/uop-reshape [b c k t-out stride])
+          (uop/uop-shrink [[0 b] [0 c] [0 k] [0 t-out] [0 1]])
+          (uop/uop-reshape [b c k t-out])))))
+
+(defn lower-conv1d
+  "Lowers `[:conv1d head X W bias? {:stride s :padding p :dilation d :groups g}]`
+   into pure Movement + Reduce UOps matching PyTorch `conv1d` semantics.
+   X: `[B, C_in, T_in]`, W: `[C_out, C_in/G, K]`, optional bias: `[C_out]`."
+  [x-uop w-uop bias-uop attrs]
+  (let [[b _c-in t-in] (:shape x-uop)
+        [c-out c-in-g k] (:shape w-uop)
+        b (long b)
+        t-in (long t-in)
+        c-out (long c-out)
+        c-in-g (long c-in-g)
+        k (long k)
+        stride (long (or (:stride attrs) 1))
+        padding (long (or (:padding attrs) 0))
+        dilation (long (or (:dilation attrs) 1))
+        groups (long (or (:groups attrs) 1))
+        c-out-g (quot c-out groups)
+        k-eff (inc (* (dec k) dilation))
+        t-pad (+ t-in (* 2 padding))
+        t-out (inc (quot (- t-pad k-eff) stride))
+        x-pad (if (pos? padding)
+                (uop/uop-pad x-uop [[0 0] [0 0] [padding padding]])
+                x-uop)
+        x-col (pool1d-uop x-pad k stride dilation t-out)
+        x-exp (-> x-col
+                  (uop/uop-reshape [b groups 1 c-in-g k t-out])
+                  (uop/uop-expand [b groups c-out-g c-in-g k t-out]))
+        w-exp (-> w-uop
+                  (uop/uop-reshape [1 groups c-out-g c-in-g k 1])
+                  (uop/uop-expand [b groups c-out-g c-in-g k t-out]))
+        prod (uop/uop-alu :uop/mul x-exp w-exp)
+        y (-> prod
+              (uop/uop-reduce :add [3 4] false)
+              (uop/uop-reshape [b c-out t-out]))]
+    (if bias-uop
+      (let [b-bc (-> bias-uop
+                     (uop/uop-reshape [1 c-out 1])
+                     (uop/uop-expand [b c-out t-out]))]
+        (uop/uop-alu :uop/add y b-bc))
+      y)))
+
+(defn lower-conv-transpose1d
+  "Lowers `[:conv-transpose1d head X W bias? {:stride s :padding p :output-padding op :dilation d :groups g}]`
+   into pure Movement + `lower-conv1d` UOps matching PyTorch `conv_transpose1d` semantics.
+   X: `[B, C_in, T_in]`, W: `[C_in, C_out/G, K]`, optional bias: `[C_out]`."
+  [x-uop w-uop bias-uop attrs]
+  (let [[b c-in t-in] (:shape x-uop)
+        [_c-in-w c-out-g k] (:shape w-uop)
+        b (long b)
+        c-in (long c-in)
+        t-in (long t-in)
+        c-out-g (long c-out-g)
+        k (long k)
+        stride (long (or (:stride attrs) 1))
+        padding (long (or (:padding attrs) 0))
+        out-pad (long (or (:output-padding attrs) (:output_padding attrs) 0))
+        dilation (long (or (:dilation attrs) 1))
+        groups (long (or (:groups attrs) 1))
+        c-in-g (quot c-in groups)
+        c-out (* c-out-g groups)
+        t-up (inc (* (dec t-in) stride))
+        x-up (if (== 1 stride)
+               x-uop
+               (-> x-uop
+                   (uop/uop-reshape [b c-in t-in 1])
+                   (uop/uop-pad [[0 0] [0 0] [0 0] [0 (dec stride)]])
+                   (uop/uop-reshape [b c-in (* t-in stride)])
+                   (uop/uop-shrink [[0 b] [0 c-in] [0 t-up]])))
+        raw-pad-l (- (* (dec k) dilation) padding)
+        raw-pad-r (+ (- (* (dec k) dilation) padding) out-pad)
+        crop-l (if (neg? raw-pad-l) (- raw-pad-l) 0)
+        crop-r (if (neg? raw-pad-r) (- raw-pad-r) 0)
+        pad-l (max 0 raw-pad-l)
+        pad-r (max 0 raw-pad-r)
+        x-cropped (if (or (pos? crop-l) (pos? crop-r))
+                    (uop/uop-shrink x-up [[0 b] [0 c-in] [crop-l (- t-up crop-r)]])
+                    x-up)
+        x-ready (if (or (pos? pad-l) (pos? pad-r))
+                  (uop/uop-pad x-cropped [[0 0] [0 0] [pad-l pad-r]])
+                  x-cropped)
+        w-trans (-> w-uop
+                    (uop/uop-reshape [groups c-in-g c-out-g k])
+                    (uop/uop-permute [0 2 1 3])
+                    (uop/uop-reshape [c-out c-in-g k])
+                    (uop/uop-flip [false false true]))]
+    (lower-conv1d x-ready w-trans bias-uop {:stride 1 :padding 0 :dilation dilation :groups groups})))
+
 (defn- lower-int4-unpack
   "Lowers `[:int4-unpack head packed scale]` into pure view + ALU UOps without `:uop/cat`.
    Unpacks each byte of `packed` (`[rows, half-cols] :i8`) into two 4-bit nibbles (low nibble = even col,
@@ -906,6 +1028,18 @@
 
                       :else
                       (throw (ex-info "Unsupported contraction body arity in UOp lowering" {:eqn eqn})))
+
+                    (= op :conv1d)
+                    (let [x-uop (get env (first (first body)))
+                          w-uop (get env (first (second body)))
+                          b-uop (when (nth body 2 nil) (get env (first (nth body 2))))]
+                      (lower-conv1d x-uop w-uop b-uop attrs))
+
+                    (= op :conv-transpose1d)
+                    (let [x-uop (get env (first (first body)))
+                          w-uop (get env (first (second body)))
+                          b-uop (when (nth body 2 nil) (get env (first (nth body 2))))]
+                      (lower-conv-transpose1d x-uop w-uop b-uop attrs))
 
                     (= op :gather)
                     (let [w-uop (get env (first (first body)))
