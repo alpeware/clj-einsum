@@ -27,10 +27,10 @@
   ([config]
    (if (map? config)
      (uop-backend? (:backend config) (:target config))
-     (contains? #{:uop :uop-rocm :uop-intel :intel :uop-cpu} config)))
+     (contains? #{:uop :uop-rocm :uop-nv :nv :cuda :uop-intel :intel :uop-cpu} config)))
   ([b t]
-   (or (contains? #{:uop :uop-rocm :uop-intel :intel :uop-cpu} b)
-       (contains? #{:uop :uop-rocm :uop-intel :intel :uop-cpu} t))))
+   (or (contains? #{:uop :uop-rocm :uop-nv :nv :cuda :uop-intel :intel :uop-cpu} b)
+       (contains? #{:uop :uop-rocm :uop-nv :nv :cuda :uop-intel :intel :uop-cpu} t))))
 
 (defn find-model-dir
   "Finds the first existing model directory from candidate paths."

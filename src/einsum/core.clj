@@ -29,7 +29,7 @@
                 :client nil
                 :destroy-fn (fn [_ _] nil)}
 
-               (contains? #{:uop :uop-cpu :uop-rocm :uop-intel :intel :opencl} target)
+               (contains? #{:uop :uop-cpu :uop-rocm :uop-nv :nv :cuda :uop-intel :intel :opencl} target)
                (uop-rt/init-uop-context! target opts)
 
                :else
@@ -84,7 +84,7 @@
         :client nil
         :destroy-fn (fn [_ _] nil)}
 
-       (contains? #{:uop :uop-cpu :uop-rocm :uop-intel :intel :opencl} target)
+       (contains? #{:uop :uop-cpu :uop-rocm :uop-nv :nv :cuda :uop-intel :intel :opencl} target)
        (uop-rt/init-uop-context! target (assoc opts :quiet? true))
 
        :else

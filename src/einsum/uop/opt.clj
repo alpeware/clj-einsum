@@ -356,8 +356,11 @@
    (optimize-kernel kernel-entry {:target :rocm}))
   ([kernel-entry opts]
    (let [raw-target (:target opts :rocm)
-         target (if (= raw-target :uop-intel) :intel raw-target)]
-     (if (and (contains? #{:rocm :intel} target) (not (:disable-catalog? opts)))
+         target (cond
+                  (= raw-target :uop-intel) :intel
+                  (contains? #{:uop-nv :cuda} raw-target) :nv
+                  :else raw-target)]
+     (if (and (contains? #{:rocm :intel :nv} target) (not (:disable-catalog? opts)))
        (if-let [recipe (lookup-catalog kernel-entry)]
          (let [base-ke (assoc kernel-entry :target target)]
            (if (and (:local-size recipe) (:opts recipe))

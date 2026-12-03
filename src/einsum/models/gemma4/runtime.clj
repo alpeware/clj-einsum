@@ -531,7 +531,7 @@
                                    (or uop? (nil? prefill-exec) (> seq-len (cfg/max-safe-prefill-seq-len config)))
                                    (pos? target-chunk-sz))
                           (kernels/compile-gemma4-chunked-prefill-executable session seq-len target-chunk-sz)))
-         _ (when (and uop? (contains? #{:rocm :intel} (:uop-target ctx)))
+         _ (when (and uop? (contains? #{:rocm :intel :nv} (:uop-target ctx)))
              (arena/with-device-arena [warmup-arena session-arena]
                (let [zero-pos (int-array 1)
                      pos-b (arena/device-buffer warmup-arena zero-pos [1] :i32)]
