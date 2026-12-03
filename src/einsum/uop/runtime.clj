@@ -8,6 +8,7 @@
      kernels back-to-back on the default HIP stream with zero intermediate host-device synchronization."
   (:require [clojure.java.io :as io]
             [clojure.java.shell :as sh]
+            [clojure.string :as str]
             [einsum.hardware :as hw]
             [einsum.logic.interpret :as interpret]
             [einsum.uop.lower :as uop-lower]
@@ -405,6 +406,205 @@
   (boolean (:available? (init-opencl-bindings!))))
 
 ;; -----------------------------------------------------------------------------
+;; 2c. Direct NVIDIA Driver API (`libcuda.so.1`) & NVRTC (`libnvrtc.so.13`) FFM
+;;     (EINSUM-BIP-001: Zero CUDA runtime dependency; PTX via cuModuleLoadDataEx)
+;; -----------------------------------------------------------------------------
+
+(defonce ^:private nv-runtime-state (atom nil))
+
+(def ^:private CU_JIT_ERROR_LOG_BUFFER (int 5))
+(def ^:private CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES (int 6))
+
+(defn nv-arch-flag
+  "Formats NVRTC virtual architecture flag from device compute capability `(major, minor)`."
+  ^String [^long major ^long minor]
+  (str "--gpu-architecture=compute_" major minor))
+
+(defn check-cu!
+  "Fails closed with structured `ex-info` when a CUDA Driver API call returns non-zero `rc`."
+  ([^long rc ^String op-name]
+   (check-cu! rc op-name nil))
+  ([^long rc ^String op-name jit-log]
+   (when-not (zero? rc)
+     (throw (ex-info (str "CUDA Driver API error in " op-name ": rc=" rc
+                          (when (and jit-log (not (str/blank? jit-log)))
+                            (str "\nPTXAS JIT log:\n" jit-log)))
+                     (cond-> {:op op-name :rc rc :backend :nv}
+                       (some? jit-log) (assoc :jit-log jit-log)))))))
+
+(defn check-nvrtc!
+  "Fails closed with structured `ex-info` when an NVRTC call returns non-zero `rc`."
+  ([^long rc ^String op-name]
+   (check-nvrtc! rc op-name nil))
+  ([^long rc ^String op-name compiler-log]
+   (when-not (zero? rc)
+     (throw (ex-info (str "NVRTC error in " op-name ": rc=" rc
+                          (when (and compiler-log (not (str/blank? compiler-log)))
+                            (str "\nNVRTC log:\n" compiler-log)))
+                     (cond-> {:op op-name :rc rc :backend :nv}
+                       (some? compiler-log) (assoc :compiler-log compiler-log)))))))
+
+(defn- find-first-existing-lib
+  ^String [env-var candidates]
+  (or (when-let [p (System/getenv env-var)]
+        (when (.exists (io/file p)) p))
+      (some (fn [^String p] (when (.exists (io/file p)) p)) candidates)))
+
+(defn init-nv-bindings!
+  "Loads `libcuda.so.1` (Driver API) and `libnvrtc.so.13`/`libnvrtc.so` via Java 25 Project
+   Panama FFM, initializes device 0 with ABI-stable `cuDevicePrimaryCtxRetain`, and queries SM
+   compute capability (`compute_75`, `compute_120`, etc.). Returns bindings map or nil if unavailable."
+  []
+  (if-let [cached @nv-runtime-state]
+    (when (:available? cached) cached)
+    (let [state
+          (try
+            (let [cu-path (find-first-existing-lib
+                           "CUDA_DRIVER_LIBRARY_PATH"
+                           ["/usr/lib64-nvidia/libcuda.so.1"
+                            "/usr/lib/x86_64-linux-gnu/libcuda.so.1"
+                            "/usr/lib64/libcuda.so.1"])
+                  rtc-path (find-first-existing-lib
+                            "NVRTC_LIBRARY_PATH"
+                            ["/usr/local/cuda/targets/x86_64-linux/lib/libnvrtc.so.13"
+                             "/usr/local/cuda/lib64/libnvrtc.so.13"
+                             "/usr/local/cuda/lib64/libnvrtc.so.12"
+                             "/usr/local/cuda/lib64/libnvrtc.so"
+                             "/usr/lib/x86_64-linux-gnu/libnvrtc.so"])]
+              (if-not (and cu-path rtc-path)
+                {:available? false :reason "NVIDIA Driver (libcuda.so.1) or NVRTC library not found"}
+                (let [lib-arena (Arena/ofShared)
+                      linker (Linker/nativeLinker)
+                      cu-lookup (SymbolLookup/libraryLookup cu-path lib-arena)
+                      rtc-lookup (SymbolLookup/libraryLookup rtc-path lib-arena)
+                      addr ValueLayout/ADDRESS
+                      jint ValueLayout/JAVA_INT
+                      jlong ValueLayout/JAVA_LONG
+                      cuInit (make-downcall linker cu-lookup "cuInit"
+                                            (FunctionDescriptor/of jint (into-array MemoryLayout [jint])))
+                      cuDeviceGetCount (make-downcall linker cu-lookup "cuDeviceGetCount"
+                                                      (FunctionDescriptor/of jint (into-array MemoryLayout [addr])))
+                      cuDeviceGet (make-downcall linker cu-lookup "cuDeviceGet"
+                                                 (FunctionDescriptor/of jint (into-array MemoryLayout [addr jint])))
+                      cuDeviceGetName (make-downcall linker cu-lookup "cuDeviceGetName"
+                                                     (FunctionDescriptor/of jint (into-array MemoryLayout [addr jint jint])))
+                      cuDeviceComputeCapability (make-downcall linker cu-lookup "cuDeviceComputeCapability"
+                                                               (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr jint])))
+                      cuDevicePrimaryCtxRetain (make-downcall linker cu-lookup "cuDevicePrimaryCtxRetain"
+                                                              (FunctionDescriptor/of jint (into-array MemoryLayout [addr jint])))
+                      cuCtxSetCurrent (make-downcall linker cu-lookup "cuCtxSetCurrent"
+                                                     (FunctionDescriptor/of jint (into-array MemoryLayout [addr])))
+                      cuDevicePrimaryCtxRelease (make-downcall linker cu-lookup "cuDevicePrimaryCtxRelease"
+                                                               (FunctionDescriptor/of jint (into-array MemoryLayout [jint])))
+                      cuCtxSynchronize (make-downcall linker cu-lookup "cuCtxSynchronize"
+                                                      (FunctionDescriptor/of jint (into-array MemoryLayout [])))
+                      cuMemAlloc (make-downcall linker cu-lookup "cuMemAlloc_v2"
+                                                (FunctionDescriptor/of jint (into-array MemoryLayout [addr jlong])))
+                      cuMemFree (make-downcall linker cu-lookup "cuMemFree_v2"
+                                               (FunctionDescriptor/of jint (into-array MemoryLayout [addr])))
+                      cuMemcpyHtoD (make-downcall linker cu-lookup "cuMemcpyHtoD_v2"
+                                                  (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr jlong])))
+                      cuMemcpyDtoH (make-downcall linker cu-lookup "cuMemcpyDtoH_v2"
+                                                  (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr jlong])))
+                      cuModuleLoadDataEx (make-downcall linker cu-lookup "cuModuleLoadDataEx"
+                                                        (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr jint addr addr])))
+                      cuModuleUnload (make-downcall linker cu-lookup "cuModuleUnload"
+                                                    (FunctionDescriptor/of jint (into-array MemoryLayout [addr])))
+                      cuModuleGetFunction (make-downcall linker cu-lookup "cuModuleGetFunction"
+                                                         (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr addr])))
+                      cuLaunchKernel (make-downcall linker cu-lookup "cuLaunchKernel"
+                                                    (FunctionDescriptor/of jint
+                                                                           (into-array MemoryLayout
+                                                                                       [addr jint jint jint jint jint jint jint addr addr addr])))
+                      nvrtcCreateProgram (make-downcall linker rtc-lookup "nvrtcCreateProgram"
+                                                        (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr addr jint addr addr])))
+                      nvrtcCompileProgram (make-downcall linker rtc-lookup "nvrtcCompileProgram"
+                                                         (FunctionDescriptor/of jint (into-array MemoryLayout [addr jint addr])))
+                      nvrtcGetProgramLogSize (make-downcall linker rtc-lookup "nvrtcGetProgramLogSize"
+                                                            (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr])))
+                      nvrtcGetProgramLog (make-downcall linker rtc-lookup "nvrtcGetProgramLog"
+                                                        (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr])))
+                      nvrtcGetPTXSize (make-downcall linker rtc-lookup "nvrtcGetPTXSize"
+                                                     (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr])))
+                      nvrtcGetPTX (make-downcall linker rtc-lookup "nvrtcGetPTX"
+                                                 (FunctionDescriptor/of jint (into-array MemoryLayout [addr addr])))
+                      nvrtcDestroyProgram (make-downcall linker rtc-lookup "nvrtcDestroyProgram"
+                                                         (FunctionDescriptor/of jint (into-array MemoryLayout [addr])))]
+                  (with-open [tmp (Arena/ofConfined)]
+                    (let [rc-init (int (.invokeWithArguments cuInit (into-array Object [(int 0)])))
+                          cnt-slot (.allocate tmp jint)
+                          rc-cnt (when (zero? rc-init)
+                                   (int (.invokeWithArguments cuDeviceGetCount (into-array Object [cnt-slot]))))
+                          dev-count (if (and (zero? rc-init) (zero? rc-cnt))
+                                      (.get cnt-slot jint 0)
+                                      0)]
+                      (if (pos? dev-count)
+                        (let [dev-slot (.allocate tmp jint)
+                              _ (check-cu! (int (.invokeWithArguments cuDeviceGet (into-array Object [dev-slot (int 0)]))) "cuDeviceGet")
+                              dev-id (.get dev-slot jint 0)
+                              maj-slot (.allocate tmp jint)
+                              min-slot (.allocate tmp jint)
+                              _ (check-cu! (int (.invokeWithArguments cuDeviceComputeCapability (into-array Object [maj-slot min-slot (int dev-id)])))
+                                           "cuDeviceComputeCapability")
+                              sm-major (long (.get maj-slot jint 0))
+                              sm-minor (long (.get min-slot jint 0))
+                              name-seg (.allocate tmp (long 256))
+                              _ (check-cu! (int (.invokeWithArguments cuDeviceGetName (into-array Object [name-seg (int 256) (int dev-id)])))
+                                           "cuDeviceGetName")
+                              dev-name (.getString name-seg 0)
+                              ctx-slot (.allocate tmp addr)
+                              _ (check-cu! (int (.invokeWithArguments cuDevicePrimaryCtxRetain (into-array Object [ctx-slot (int dev-id)])))
+                                           "cuDevicePrimaryCtxRetain")
+                              cu-ctx (.get ctx-slot addr 0)
+                              _ (check-cu! (int (.invokeWithArguments cuCtxSetCurrent (into-array Object [cu-ctx])))
+                                           "cuCtxSetCurrent")]
+                          {:available? true
+                           :device-count dev-count
+                           :device-id dev-id
+                           :device-name dev-name
+                           :sm-major sm-major
+                           :sm-minor sm-minor
+                           :arch (str "sm_" sm-major sm-minor)
+                           :arch-flag (nv-arch-flag sm-major sm-minor)
+                           :cu-ctx cu-ctx
+                           :arena lib-arena
+                           :cuInit cuInit
+                           :cuDeviceGetCount cuDeviceGetCount
+                           :cuDeviceGet cuDeviceGet
+                           :cuDeviceGetName cuDeviceGetName
+                           :cuDeviceComputeCapability cuDeviceComputeCapability
+                           :cuDevicePrimaryCtxRetain cuDevicePrimaryCtxRetain
+                           :cuCtxSetCurrent cuCtxSetCurrent
+                           :cuDevicePrimaryCtxRelease cuDevicePrimaryCtxRelease
+                           :cuCtxSynchronize cuCtxSynchronize
+                           :cuMemAlloc cuMemAlloc
+                           :cuMemFree cuMemFree
+                           :cuMemcpyHtoD cuMemcpyHtoD
+                           :cuMemcpyDtoH cuMemcpyDtoH
+                           :cuModuleLoadDataEx cuModuleLoadDataEx
+                           :cuModuleUnload cuModuleUnload
+                           :cuModuleGetFunction cuModuleGetFunction
+                           :cuLaunchKernel cuLaunchKernel
+                           :nvrtcCreateProgram nvrtcCreateProgram
+                           :nvrtcCompileProgram nvrtcCompileProgram
+                           :nvrtcGetProgramLogSize nvrtcGetProgramLogSize
+                           :nvrtcGetProgramLog nvrtcGetProgramLog
+                           :nvrtcGetPTXSize nvrtcGetPTXSize
+                           :nvrtcGetPTX nvrtcGetPTX
+                           :nvrtcDestroyProgram nvrtcDestroyProgram})
+                        {:available? false
+                         :reason (str "cuInit/cuDeviceGetCount found 0 NVIDIA devices (rc=" rc-init ")")}))))))
+            (catch Throwable t
+              {:available? false :reason (.getMessage t)}))]
+      (reset! nv-runtime-state state)
+      (when (:available? state) state))))
+
+(defn nv-available?
+  "Returns true if NVIDIA Driver API (`libcuda.so.1`) + NVRTC and at least one GPU are available."
+  []
+  (boolean (:available? (init-nv-bindings!))))
+
+;; -----------------------------------------------------------------------------
 ;; 3. Device Buffer Allocation, Host <-> Device Transfers, & Cleanup
 ;; -----------------------------------------------------------------------------
 
@@ -460,6 +660,26 @@
                  :host-registered-seg seg
                  :owned? true})))))
 
+      (= target :nv)
+      (let [nv (or (:nv ctx) (init-nv-bindings!))
+            ^MethodHandle set-ctx (:cuCtxSetCurrent nv)
+            ^MethodHandle cuMemAlloc (:cuMemAlloc nv)]
+        (check-cu! (int (.invokeWithArguments set-ctx (into-array Object [(:cu-ctx nv)]))) "cuCtxSetCurrent")
+        (with-open [tmp (Arena/ofConfined)]
+          (let [ptr-slot (.allocate tmp ValueLayout/ADDRESS)
+                rc (int (.invokeWithArguments cuMemAlloc (into-array Object [ptr-slot (long byte-size)])))]
+            (check-cu! rc "cuMemAlloc_v2")
+            (let [dptr (.get ptr-slot ValueLayout/ADDRESS 0)]
+              {:uop-buffer? true
+               :target :nv
+               :dtype storage-dt
+               :orig-dtype storage-dt
+               :shape (vec shape)
+               :size elem-count
+               :byte-size byte-size
+               :ptr dptr
+               :owned? true}))))
+
       (= target :intel)
       (let [cl (or (:opencl ctx) (init-opencl-bindings!))
             ^MethodHandle clCreateBuffer (:clCreateBuffer cl)
@@ -514,6 +734,16 @@
               (when (and dptr (not (.equals MemorySegment/NULL dptr)))
                 (let [rc (int (.invokeWithArguments hipFree (into-array Object [dptr])))]
                   (check-hip! rc "hipFree"))))))
+
+        :nv
+        (when-let [nv (or (:nv ctx) @nv-runtime-state)]
+          (when (:available? nv)
+            (let [^MethodHandle set-ctx (:cuCtxSetCurrent nv)
+                  ^MethodHandle cuMemFree (:cuMemFree nv)
+                  ^MemorySegment dptr (:ptr buf)]
+              (when (and dptr (not (.equals MemorySegment/NULL dptr)))
+                (check-cu! (int (.invokeWithArguments set-ctx (into-array Object [(:cu-ctx nv)]))) "cuCtxSetCurrent")
+                (check-cu! (int (.invokeWithArguments cuMemFree (into-array Object [dptr]))) "cuMemFree_v2")))))
 
         :intel
         (when-let [cl (or (:opencl ctx) @opencl-runtime-state)]
@@ -822,6 +1052,29 @@
                                                                                 (int 1)])))]
                           (check-hip! rc "hipMemcpy(HtoD staged)"))))))
 
+                :nv
+                (let [nv (or (:nv ctx) (init-nv-bindings!))
+                      ^MethodHandle set-ctx (:cuCtxSetCurrent nv)
+                      ^MethodHandle cuMemcpyHtoD (:cuMemcpyHtoD nv)
+                      copy-bytes (long (* elem-count (dtype-byte-size storage-dt)))]
+                  (check-cu! (int (.invokeWithArguments set-ctx (into-array Object [(:cu-ctx nv)]))) "cuCtxSetCurrent")
+                  (if (and (instance? MemorySegment host-data)
+                           (= (or dtype :f32) storage-dt)
+                           (>= (.byteSize ^MemorySegment host-data) copy-bytes))
+                    (check-cu! (int (.invokeWithArguments cuMemcpyHtoD
+                                                          (into-array Object [(:ptr dev-buf)
+                                                                              ^MemorySegment host-data
+                                                                              copy-bytes])))
+                               "cuMemcpyHtoD_v2 (direct)")
+                    (with-open [staging (Arena/ofConfined)]
+                      (let [stage-seg (.allocate staging (long byte-size) 64)
+                            _ (populate-host-segment! stage-seg host-data elem-count (or dtype :f32) storage-dt)
+                            rc (int (.invokeWithArguments cuMemcpyHtoD
+                                                          (into-array Object [(:ptr dev-buf)
+                                                                              stage-seg
+                                                                              copy-bytes])))]
+                        (check-cu! rc "cuMemcpyHtoD_v2 (staged)")))))
+
                 :intel
                 (let [cl (or (:opencl ctx) (init-opencl-bindings!))
                       ^MethodHandle clEnqueueWriteBuffer (:clEnqueueWriteBuffer cl)
@@ -901,6 +1154,21 @@
              (check-hip! rc "hipMemcpy(DtoH)")
              (segment->floats! stage-seg out elem-count dt))))
 
+       :nv
+       (let [nv (or (:nv ctx) (init-nv-bindings!))
+             ^MethodHandle set-ctx (:cuCtxSetCurrent nv)
+             ^MethodHandle cuMemcpyDtoH (:cuMemcpyDtoH nv)
+             byte-len (* elem-count (dtype-byte-size dt))]
+         (check-cu! (int (.invokeWithArguments set-ctx (into-array Object [(:cu-ctx nv)]))) "cuCtxSetCurrent")
+         (with-open [staging (Arena/ofConfined)]
+           (let [stage-seg (.allocate staging (long (max 8 byte-len)) 64)
+                 rc (int (.invokeWithArguments cuMemcpyDtoH
+                                               (into-array Object [stage-seg
+                                                                   (:ptr uop-buf)
+                                                                   (long byte-len)])))]
+             (check-cu! rc "cuMemcpyDtoH_v2")
+             (segment->floats! stage-seg out elem-count dt))))
+
        :intel
        (let [cl (or (:opencl ctx) (init-opencl-bindings!))
              ^MethodHandle clEnqueueReadBuffer (:clEnqueueReadBuffer cl)
@@ -943,6 +1211,21 @@
                                                                   (long byte-len)
                                                                   (int 2)])))]
             (check-hip! rc "hipMemcpy(DtoH int)")
+            (MemorySegment/copy stage-seg ValueLayout/JAVA_INT 0 out 0 (int elem-count)))))
+
+      :nv
+      (let [nv (or (:nv ctx) (init-nv-bindings!))
+            ^MethodHandle set-ctx (:cuCtxSetCurrent nv)
+            ^MethodHandle cuMemcpyDtoH (:cuMemcpyDtoH nv)
+            byte-len (* elem-count 4)]
+        (check-cu! (int (.invokeWithArguments set-ctx (into-array Object [(:cu-ctx nv)]))) "cuCtxSetCurrent")
+        (with-open [staging (Arena/ofConfined)]
+          (let [stage-seg (.allocate staging (long (max 8 byte-len)) 64)
+                rc (int (.invokeWithArguments cuMemcpyDtoH
+                                              (into-array Object [stage-seg
+                                                                  (:ptr uop-buf)
+                                                                  (long byte-len)])))]
+            (check-cu! rc "cuMemcpyDtoH_v2 (int)")
             (MemorySegment/copy stage-seg ValueLayout/JAVA_INT 0 out 0 (int elem-count)))))
 
       :intel
@@ -1129,6 +1412,119 @@
               (.put compiled-module-cache mod-hash mod-entry)
               mod-entry))))))
 
+(defn compile-nv-module!
+  "Compiles a batched CUDA C translation unit containing all unique kernels for a schedule
+   into PTX via `libnvrtc.so.13` (cached on disk in `~/.cache/clj_einsum/uop/`), loads it via
+   `cuModuleLoadDataEx` with `CU_JIT_ERROR_LOG_BUFFER`, and resolves `CUfunction` handles."
+  [ctx unique-rendered-kernels]
+  (let [nv (or (:nv ctx) (init-nv-bindings!))
+        ^MethodHandle set-ctx (:cuCtxSetCurrent nv)
+        _ (check-cu! (int (.invokeWithArguments set-ctx (into-array Object [(:cu-ctx nv)]))) "cuCtxSetCurrent")
+        arch (or (:arch nv) "sm_75")
+        arch-flag (or (:arch-flag nv) "--gpu-architecture=compute_75")
+        sb (StringBuilder.)
+        _ (.append sb "// Generated by clj-einsum UOp Batched NV Module (:uop-nv, libcuda + NVRTC -> PTX)\n")
+        _ (.append sb "#ifndef INFINITY\n#define INFINITY (1.0f/0.0f)\n#endif\n\n")
+        _ (.append sb "static inline __device__ float bf16_to_f32(unsigned short x) {\n  union { unsigned int u; float f; } v;\n  v.u = ((unsigned int)x) << 16;\n  return v.f;\n}\n")
+        _ (.append sb "static inline __device__ unsigned short f32_to_bf16(float x) {\n  union { float f; unsigned int u; } v;\n  v.f = x;\n  return (unsigned short)((v.u + 0x7fffU + ((v.u >> 16) & 1U)) >> 16);\n}\n\n")
+        _ (doseq [rk unique-rendered-kernels]
+            (.append sb (:canonical-body rk))
+            (.append sb "\n"))
+        full-src (.toString sb)
+        mod-hash (subs (sha256-hex (str "nv:" arch ":" full-src)) 0 24)]
+    (or (.get compiled-module-cache mod-hash)
+        (let [cache-dir (ensure-cache-dir!)
+              ptx-file (io/file cache-dir (str "uop_" arch "_" mod-hash ".ptx"))
+              ^bytes ptx-bytes
+              (if (.exists ptx-file)
+                (Files/readAllBytes (.toPath ptx-file))
+                (with-open [arena (Arena/ofConfined)]
+                  (let [^MethodHandle nvrtcCreateProgram (:nvrtcCreateProgram nv)
+                        ^MethodHandle nvrtcCompileProgram (:nvrtcCompileProgram nv)
+                        ^MethodHandle nvrtcGetProgramLogSize (:nvrtcGetProgramLogSize nv)
+                        ^MethodHandle nvrtcGetProgramLog (:nvrtcGetProgramLog nv)
+                        ^MethodHandle nvrtcGetPTXSize (:nvrtcGetPTXSize nv)
+                        ^MethodHandle nvrtcGetPTX (:nvrtcGetPTX nv)
+                        ^MethodHandle nvrtcDestroyProgram (:nvrtcDestroyProgram nv)
+                        prog-slot (.allocate arena ValueLayout/ADDRESS)
+                        src-seg (.allocateFrom arena full-src)
+                        name-seg (.allocateFrom arena (str "uop_" mod-hash ".cu"))
+                        rc-create (int (.invokeWithArguments nvrtcCreateProgram
+                                                             (into-array Object [prog-slot src-seg name-seg (int 0)
+                                                                                 MemorySegment/NULL MemorySegment/NULL])))
+                        _ (check-nvrtc! rc-create "nvrtcCreateProgram")
+                        prog (.get prog-slot ValueLayout/ADDRESS 0)
+                        opts [arch-flag "--use_fast_math"]
+                        opts-seg (.allocate arena ValueLayout/ADDRESS (count opts))]
+                    (doseq [[idx opt-str] (map-indexed vector opts)]
+                      (.setAtIndex opts-seg ValueLayout/ADDRESS (long idx) (.allocateFrom arena ^String opt-str)))
+                    (let [rc-comp (int (.invokeWithArguments nvrtcCompileProgram
+                                                             (into-array Object [prog (int (count opts)) opts-seg])))]
+                      (when-not (zero? rc-comp)
+                        (let [log-sz-slot (.allocate arena ValueLayout/JAVA_LONG)
+                              _ (.invokeWithArguments nvrtcGetProgramLogSize (into-array Object [prog log-sz-slot]))
+                              log-sz (.get log-sz-slot ValueLayout/JAVA_LONG 0)
+                              log-seg (.allocate arena (inc (max 1 log-sz)))
+                              _ (.invokeWithArguments nvrtcGetProgramLog (into-array Object [prog log-seg]))
+                              log-bytes (byte-array (int log-sz))
+                              _ (MemorySegment/copy log-seg ValueLayout/JAVA_BYTE 0 log-bytes 0 (int log-sz))
+                              log-str (String. log-bytes java.nio.charset.StandardCharsets/UTF_8)]
+                          (.invokeWithArguments nvrtcDestroyProgram (into-array Object [prog-slot]))
+                          (check-nvrtc! rc-comp "nvrtcCompileProgram" log-str)))
+                      (let [ptx-sz-slot (.allocate arena ValueLayout/JAVA_LONG)
+                            rc-sz (int (.invokeWithArguments nvrtcGetPTXSize (into-array Object [prog ptx-sz-slot])))
+                            _ (check-nvrtc! rc-sz "nvrtcGetPTXSize")
+                            ptx-sz (.get ptx-sz-slot ValueLayout/JAVA_LONG 0)
+                            ptx-seg (.allocate arena ptx-sz)
+                            rc-ptx (int (.invokeWithArguments nvrtcGetPTX (into-array Object [prog ptx-seg])))
+                            _ (check-nvrtc! rc-ptx "nvrtcGetPTX")
+                            _ (.invokeWithArguments nvrtcDestroyProgram (into-array Object [prog-slot]))
+                            bytes-arr (byte-array ptx-sz)]
+                        (MemorySegment/copy ptx-seg ValueLayout/JAVA_BYTE 0 bytes-arr 0 (int ptx-sz))
+                        (let [tmp-ptx (io/file cache-dir (str "tmp_" mod-hash "_" (System/nanoTime) ".ptx"))]
+                          (Files/write (.toPath tmp-ptx) bytes-arr (make-array java.nio.file.OpenOption 0))
+                          (Files/move (.toPath tmp-ptx) (.toPath ptx-file)
+                                      (into-array java.nio.file.CopyOption [StandardCopyOption/REPLACE_EXISTING])))
+                        bytes-arr)))))]
+          (with-open [arena (Arena/ofConfined)]
+            (let [^MethodHandle cuModuleLoadDataEx (:cuModuleLoadDataEx nv)
+                  ^MethodHandle cuModuleGetFunction (:cuModuleGetFunction nv)
+                  image-seg (.allocate arena (inc (alength ptx-bytes)) 64)
+                  _ (MemorySegment/copy ptx-bytes 0 image-seg ValueLayout/JAVA_BYTE 0 (alength ptx-bytes))
+                  _ (.set image-seg ValueLayout/JAVA_BYTE (long (alength ptx-bytes)) (byte 0))
+                  jit-log-cap 16384
+                  jit-log-seg (.allocate arena (long jit-log-cap))
+                  _ (.fill jit-log-seg (byte 0))
+                  opts-arr (.allocate arena ValueLayout/JAVA_INT 2)
+                  _ (.setAtIndex opts-arr ValueLayout/JAVA_INT 0 CU_JIT_ERROR_LOG_BUFFER)
+                  _ (.setAtIndex opts-arr ValueLayout/JAVA_INT 1 CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES)
+                  opt-vals (.allocate arena ValueLayout/ADDRESS 2)
+                  _ (.setAtIndex opt-vals ValueLayout/ADDRESS 0 jit-log-seg)
+                  _ (.setAtIndex opt-vals ValueLayout/ADDRESS 1 (MemorySegment/ofAddress (long jit-log-cap)))
+                  mod-slot (.allocate arena ValueLayout/ADDRESS)
+                  rc-load (int (.invokeWithArguments cuModuleLoadDataEx
+                                                     (into-array Object [mod-slot image-seg (int 2) opts-arr opt-vals])))
+                  jit-log (when-not (zero? rc-load)
+                            (try (.getString jit-log-seg 0) (catch Throwable _ nil)))
+                  _ (check-cu! rc-load "cuModuleLoadDataEx" jit-log)
+                  mod-handle (.get mod-slot ValueLayout/ADDRESS 0)
+                  fn-handles (into {}
+                                   (map (fn [{:keys [canonical-fn-name]}]
+                                          (let [fn-slot (.allocate arena ValueLayout/ADDRESS)
+                                                fn-name-seg (.allocateFrom arena ^String canonical-fn-name)
+                                                rc-fn (int (.invokeWithArguments cuModuleGetFunction
+                                                                                 (into-array Object [fn-slot mod-handle fn-name-seg])))]
+                                            (check-cu! rc-fn (str "cuModuleGetFunction(" canonical-fn-name ")"))
+                                            [canonical-fn-name (.get fn-slot ValueLayout/ADDRESS 0)]))
+                                        unique-rendered-kernels))
+                  mod-entry {:target :nv
+                             :hash mod-hash
+                             :ptx-path (.getAbsolutePath ptx-file)
+                             :module-handle mod-handle
+                             :fn-handles fn-handles}]
+              (.put compiled-module-cache mod-hash mod-entry)
+              mod-entry))))))
+
 (defn compile-intel-module!
   "Compiles a batched OpenCL C 2.0 translation unit containing all unique kernels for a schedule
    into an Intel NEO device binary via `libOpenCL.so.1` (cached on disk in `~/.cache/clj_einsum/uop/`),
@@ -1262,18 +1658,26 @@
 ;; -----------------------------------------------------------------------------
 
 (defn init-uop-context!
-  "Initializes a UOp backend context for `:uop`, `:uop-cpu`, `:uop-rocm`, `:uop-intel`, or `:uop-webgpu`."
+  "Initializes a UOp backend context for `:uop`, `:uop-cpu`, `:uop-rocm`, `:uop-nv`, `:uop-intel`, or `:uop-webgpu`."
   ([target]
    (init-uop-context! target {}))
   ([target opts]
    (let [hip (when (contains? #{:uop :uop-rocm} target)
                (init-hip-bindings!))
+         nv (when (or (contains? #{:uop-nv :nv :cuda} target)
+                      (and (= target :uop) (not (:available? hip))))
+              (init-nv-bindings!))
          opencl (when (or (contains? #{:uop-intel :intel :opencl} target)
-                          (and (= target :uop) (not (:available? hip))))
+                          (and (= target :uop) (not (:available? hip)) (not (:available? nv))))
                   (init-opencl-bindings!))
          uop-target (cond
                       (contains? #{:uop-webgpu :webgpu} target) :webgpu
                       (= target :uop-cpu) :cpu
+                      (contains? #{:uop-nv :nv :cuda} target)
+                      (if (:available? nv)
+                        :nv
+                        (throw (ex-info "Requested :uop-nv backend, but NVIDIA Driver API (libcuda.so.1) / NVRTC is unavailable"
+                                        {:nv (or nv @nv-runtime-state)})))
                       (contains? #{:uop-intel :intel :opencl} target)
                       (if (:available? opencl)
                         :intel
@@ -1285,11 +1689,13 @@
                                                              {:hip hip})))
                       (= target :uop) (cond
                                         (:available? hip) :rocm
+                                        (:available? nv) :nv
                                         (:available? opencl) :intel
                                         :else :cpu)
                       :else :cpu)
          platform (case uop-target
                     :rocm (str "uop-rocm:" (:arch hip "gfx1100"))
+                    :nv (str "uop-nv:" (:arch nv "sm_75") ":" (:device-name nv "NVIDIA GPU"))
                     :intel (str "uop-intel:opencl:" (:arch opencl "xe2-lpg") ":" (:device-name opencl "Intel Arc Graphics"))
                     :webgpu "uop-webgpu:wgsl"
                     "uop-cpu:c99")
@@ -1298,6 +1704,7 @@
               :uop-target uop-target
               :platform platform
               :hip hip
+              :nv nv
               :opencl opencl
               :client nil
               :opts opts
@@ -1328,6 +1735,7 @@
                              second)
          compiled-mod (case uop-target
                         :rocm (compile-rocm-module! ctx unique-kernels)
+                        :nv (compile-nv-module! ctx unique-kernels)
                         :intel (compile-intel-module! ctx unique-kernels)
                         (compile-cpu-module! unique-kernels))
          fn-handles (:fn-handles compiled-mod)
@@ -1379,7 +1787,7 @@
                                                          (.setAtIndex seg ValueLayout/JAVA_LONG 2 (long lz))
                                                          seg))
                                         launch-args (case uop-target
-                                                      :rocm
+                                                      (:rocm :nv)
                                                       (object-array [fn-handle
                                                                      (int gx) (int gy) (int gz)
                                                                      (int lx) (int ly) (int lz)
@@ -1524,6 +1932,44 @@
               (let [rc-sync (int (.invokeWithArguments sync-mh empty-obj-arr))]
                 (when-not (zero? rc-sync)
                   (check-hip! rc-sync "hipDeviceSynchronize after enqueuing uop kernel graph")))))
+
+          :nv
+          (let [nv (or (:nv ctx) (init-nv-bindings!))
+                ^MethodHandle set-ctx (:cuCtxSetCurrent nv)
+                ^MethodHandle launch-mh (:cuLaunchKernel nv)
+                ^MethodHandle sync-mh (:cuCtxSynchronize nv)
+                sync-every? (boolean (System/getenv "UOP_SYNC_EVERY_KERNEL"))
+                empty-obj-arr EMPTY-OBJECT-ARRAY
+                pks (:prepared-kernels uop-exec)
+                n-pks (count pks)]
+            (check-cu! (int (.invokeWithArguments set-ctx (into-array Object [(:cu-ctx nv)]))) "cuCtxSetCurrent")
+            (dotimes [k-idx n-pks]
+              (let [pk (nth pks k-idx)
+                    ^ints slot-arr (:slot-arr pk)
+                    n-slots (alength slot-arr)
+                    ^MemorySegment arg-vals-seg (:arg-vals-seg pk)]
+                (dotimes [i n-slots]
+                  (let [slot (aget slot-arr i)
+                        ^MemorySegment ptr (aget slot-ptrs slot)]
+                    (when (nil? ptr)
+                      (throw (ex-info (format "UOp NV kernel %d (%s) arg %d (slot %d) has NIL pointer in slot-ptrs!"
+                                              (int k-idx) (str (:canonical-fn-name pk)) (int i) (int slot))
+                                      {:kernel-idx k-idx :canonical-fn-name (:canonical-fn-name pk) :slot slot})))
+                    (.setAtIndex arg-vals-seg ValueLayout/ADDRESS (long i) ptr)))
+                (let [rc (int (.invokeWithArguments launch-mh ^"[Ljava.lang.Object;" (:launch-args pk)))]
+                  (when-not (zero? rc)
+                    (let [[gx gy gz] (:global-size pk)
+                          [lx ly lz] (:local-size pk)]
+                      (check-cu! rc (format "cuLaunchKernel for kernel %d (%s) grid=[%d %d %d] block=[%d %d %d]"
+                                            k-idx (:canonical-fn-name pk) (int gx) (int gy) (int gz) (int lx) (int ly) (int lz))))))
+                (when sync-every?
+                  (let [rc-sync (int (.invokeWithArguments sync-mh empty-obj-arr))]
+                    (when-not (zero? rc-sync)
+                      (check-cu! rc-sync (format "cuCtxSynchronize after kernel %d (%s)" k-idx (:canonical-fn-name pk))))))))
+            (when-not sync-every?
+              (let [rc-sync (int (.invokeWithArguments sync-mh empty-obj-arr))]
+                (when-not (zero? rc-sync)
+                  (check-cu! rc-sync "cuCtxSynchronize after enqueuing uop NV kernel graph")))))
 
           :intel
           (let [cl (or (:opencl ctx) (init-opencl-bindings!))
