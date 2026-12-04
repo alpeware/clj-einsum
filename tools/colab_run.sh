@@ -33,14 +33,13 @@ cleanup() {
       sleep 2
     fi
   done
-  rm -f "$CFG" "$TARBALL" "$SCRIPT_FILE"
   echo "[colab_run] Verifying Active assignments: 0..."
   local usage_out
   usage_out="$(colab usage 2>&1 || true)"
   echo "$usage_out"
   if ! grep -Eq 'Active assignments:[[:space:]]*0([^0-9]|$)' <<< "$usage_out"; then
     echo "ERROR: [colab_run] Active assignments is NOT 0 after teardown (stopped=${stopped})! Attempting emergency colab stop..." >&2
-    colab stop -s "$SESSION" >/dev/null 2>&1 || true
+    colab --config "$CFG" stop -s "$SESSION" >/dev/null 2>&1 || colab stop -s "$SESSION" >/dev/null 2>&1 || true
     usage_out="$(colab usage 2>&1 || true)"
     echo "$usage_out" >&2
     if ! grep -Eq 'Active assignments:[[:space:]]*0([^0-9]|$)' <<< "$usage_out"; then
@@ -48,6 +47,7 @@ cleanup() {
       [[ "$rc" -eq 0 ]] && rc=99
     fi
   fi
+  rm -f "$CFG" "$TARBALL" "$SCRIPT_FILE"
   exit "$rc"
 }
 trap cleanup EXIT

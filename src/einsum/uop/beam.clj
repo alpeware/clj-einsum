@@ -160,56 +160,63 @@
   ([ke]
    (beam-search ke {}))
   ([ke opts]
-   (let [width (long (or (:width opts) 4))
-         depth (long (or (:depth opts) 3))
-         cost-fn (or (:cost-fn opts) (fn [cand] (time-kernel-rocm (:ctx opts) cand)))
-         use-cache? (get opts :use-cache? true)
-         user-home (System/getProperty "user.home")
-         cache-file (or (:cache-file opts)
-                        (str user-home "/.cache/clj_einsum/uop/beam_cache.edn"))
-         arch-key (str "gfx1100:" (pr-str (opt/kernel-signature ke)))
-         cached (when use-cache?
-                  (or (lookup-cache-entry cache-file arch-key)
-                      (opt/lookup-catalog ke)))]
-     (if (and cached (:opts cached))
-       cached
-       (let [init-cost (double (cost-fn ke))
-             init-beam [{:kernel-entry ke
-                         :opts (vec (or (:opts ke) []))
-                         :cost init-cost}]
-             final-beam
-             (loop [step 0
-                    current-beam init-beam]
-               (if (>= step depth)
-                 current-beam
-                 (let [expanded
-                       (reduce
-                        (fn [acc cand]
-                          (let [cur-ke (:kernel-entry cand)
-                                actions (candidate-actions cur-ke)]
-                            (into acc
-                                  (keep (fn [act]
-                                          (try
-                                            (let [next-ke (opt/apply-opt cur-ke act)
-                                                  cost (double (cost-fn next-ke))]
-                                              (when-not (Double/isInfinite cost)
-                                                {:kernel-entry next-ke
-                                                 :opts (:opts next-ke)
-                                                 :cost cost}))
-                                            (catch Throwable _ nil)))
-                                        actions))))
-                        current-beam
-                        current-beam)
-                       deduped (vals (into {} (map (fn [c] [(:opts c) c]) expanded)))
-                       sorted (sort-by :cost deduped)
-                       next-beam (vec (take width sorted))]
-                   (if (empty? next-beam)
-                     current-beam
-                     (recur (inc step) next-beam)))))
-             best (first (sort-by :cost final-beam))
-             result {:opts (:opts best)
-                     :best-cost (:cost best)
-                     :kernel-entry (:kernel-entry best)}]
-         (when use-cache?
-           (save-cache-entry! cache-file arch-key result))
-         result)))))
+   ;; EINSUM-BIP-001 (Axiom L4): `:nv` uses heuristics-only in Phase 1/2 (no ROCm profiler).
+   (if (contains? #{:nv :uop-nv :cuda} (:target opts))
+     (let [opt-ke (opt/optimize-kernel ke {:target :nv})]
+       {:kernel-entry opt-ke
+        :opts (vec (or (:opts opt-ke) []))
+        :cost 0.0
+        :source :nv-heuristics-only})
+     (let [width (long (or (:width opts) 4))
+           depth (long (or (:depth opts) 3))
+           cost-fn (or (:cost-fn opts) (fn [cand] (time-kernel-rocm (:ctx opts) cand)))
+           use-cache? (get opts :use-cache? true)
+           user-home (System/getProperty "user.home")
+           cache-file (or (:cache-file opts)
+                          (str user-home "/.cache/clj_einsum/uop/beam_cache.edn"))
+           arch-key (str "gfx1100:" (pr-str (opt/kernel-signature ke)))
+           cached (when use-cache?
+                    (or (lookup-cache-entry cache-file arch-key)
+                        (opt/lookup-catalog ke)))]
+       (if (and cached (:opts cached))
+         cached
+         (let [init-cost (double (cost-fn ke))
+               init-beam [{:kernel-entry ke
+                           :opts (vec (or (:opts ke) []))
+                           :cost init-cost}]
+               final-beam
+               (loop [step 0
+                      current-beam init-beam]
+                 (if (>= step depth)
+                   current-beam
+                   (let [expanded
+                         (reduce
+                          (fn [acc cand]
+                            (let [cur-ke (:kernel-entry cand)
+                                  actions (candidate-actions cur-ke)]
+                              (into acc
+                                    (keep (fn [act]
+                                            (try
+                                              (let [next-ke (opt/apply-opt cur-ke act)
+                                                    cost (double (cost-fn next-ke))]
+                                                (when-not (Double/isInfinite cost)
+                                                  {:kernel-entry next-ke
+                                                   :opts (:opts next-ke)
+                                                   :cost cost}))
+                                              (catch Throwable _ nil)))
+                                          actions))))
+                          current-beam
+                          current-beam)
+                         deduped (vals (into {} (map (fn [c] [(:opts c) c]) expanded)))
+                         sorted (sort-by :cost deduped)
+                         next-beam (vec (take width sorted))]
+                     (if (empty? next-beam)
+                       current-beam
+                       (recur (inc step) next-beam)))))
+               best (first (sort-by :cost final-beam))
+               result {:opts (:opts best)
+                       :best-cost (:cost best)
+                       :kernel-entry (:kernel-entry best)}]
+           (when use-cache?
+             (save-cache-entry! cache-file arch-key result))
+           result))))))
