@@ -361,7 +361,11 @@
                   (contains? #{:uop-nv :cuda} raw-target) :nv
                   :else raw-target)]
      (if (and (contains? #{:rocm :intel :nv} target) (not (:disable-catalog? opts)))
-       (if-let [recipe (lookup-catalog kernel-entry)]
+       (if-let [recipe (let [r (lookup-catalog kernel-entry)]
+                         ;; EINSUM-BIP-001 (Axiom L5): never apply RDNA3-only :wmma recipes on :nv
+                         (when (and r (or (not= target :nv)
+                                          (not (some #(= :wmma (:op %)) (:opts r)))))
+                           r))]
          (let [base-ke (assoc kernel-entry :target target)]
            (if (and (:local-size recipe) (:opts recipe))
              (let [rk (or (:rangeified base-ke) base-ke)
