@@ -1866,3 +1866,211 @@
                      (reduce + 0 (map #(count (:shaders %)) (vals (:buckets bundle))))
                      (count (:shaders bundle)))
      :weight-count (count (:weight-manifest bundle))}))
+
+;; ---------------------------------------------------------------------------
+;; Option B: Uniform-Parameterized Dynamic-Shape WGSL Bundle (Zero Server)
+;; ---------------------------------------------------------------------------
+
+(def ^:private kokoro-dynamic-wgsl-shaders
+  "Subgroup-free, uniform-parameterized WGSL compute shaders for Kokoro-82M
+   dynamic-shape inference (`t_tok`, `f_frames`, `l0`, `l1` passed via WebGPU
+   uniform buffers so ONE tiny static bundle handles arbitrary utterance lengths)."
+  {"linear_dyn"
+   "struct Params { rows: u32, in_dim: u32, out_dim: u32, _pad: u32 };
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> x_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> w_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> b_buf: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x + gid.y * 65535u * 64u;
+  let total = p.rows * p.out_dim;
+  if (i >= total) { return; }
+  let r = i / p.out_dim;
+  let o = i % p.out_dim;
+  let x_off = r * p.in_dim;
+  let w_off = o * p.in_dim;
+  var acc = b_buf[o];
+  for (var k: u32 = 0u; k < p.in_dim; k = k + 1u) {
+    acc = acc + x_buf[x_off + k] * w_buf[w_off + k];
+  }
+  out_buf[i] = acc;
+}"
+
+   "conv1d_dyn"
+   "struct Params {
+  c_in: u32, c_out: u32, t_in: u32, t_out: u32,
+  k: u32, stride: u32, pad: u32, dil: u32,
+  groups: u32, has_bias: u32, _p0: u32, _p1: u32
+};
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> x_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> w_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> b_buf: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x + gid.y * 65535u * 64u;
+  let total = p.c_out * p.t_out;
+  if (i >= total) { return; }
+  let co = i / p.t_out;
+  let to = i % p.t_out;
+  let c_out_g = p.c_out / p.groups;
+  let c_in_g = p.c_in / p.groups;
+  let g = co / c_out_g;
+  let ci_base = g * c_in_g;
+  var acc = 0.0f;
+  if (p.has_bias != 0u) { acc = b_buf[co]; }
+  for (var cig: u32 = 0u; cig < c_in_g; cig = cig + 1u) {
+    let x_row = (ci_base + cig) * p.t_in;
+    let w_row = (co * c_in_g + cig) * p.k;
+    for (var ki: u32 = 0u; ki < p.k; ki = ki + 1u) {
+      let ti = i32(to * p.stride) + i32(ki * p.dil) - i32(p.pad);
+      if (ti >= 0 && ti < i32(p.t_in)) {
+        acc = acc + x_buf[x_row + u32(ti)] * w_buf[w_row + ki];
+      }
+    }
+  }
+  out_buf[i] = acc;
+}"
+
+   "convt1d_dyn"
+   "struct Params {
+  c_in: u32, c_out: u32, t_in: u32, t_out: u32,
+  k: u32, stride: u32, pad: u32, groups: u32,
+  has_bias: u32, _p0: u32, _p1: u32, _p2: u32
+};
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> x_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> w_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> b_buf: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let i = gid.x + gid.y * 65535u * 64u;
+  let total = p.c_out * p.t_out;
+  if (i >= total) { return; }
+  let co = i / p.t_out;
+  let to = i % p.t_out;
+  let c_out_g = p.c_out / p.groups;
+  let c_in_g = p.c_in / p.groups;
+  let g = co / c_out_g;
+  let cog = co % c_out_g;
+  let ci_base = g * c_in_g;
+  var acc = 0.0f;
+  if (p.has_bias != 0u) { acc = b_buf[co]; }
+  for (var cig: u32 = 0u; cig < c_in_g; cig = cig + 1u) {
+    let ci = ci_base + cig;
+    let x_row = ci * p.t_in;
+    let w_row = (ci * c_out_g + cog) * p.k;
+    for (var ki: u32 = 0u; ki < p.k; ki = ki + 1u) {
+      let num = i32(to + p.pad) - i32(ki);
+      if (num >= 0 && (num % i32(p.stride)) == 0) {
+        let ti = num / i32(p.stride);
+        if (ti < i32(p.t_in)) {
+          acc = acc + x_buf[x_row + u32(ti)] * w_buf[w_row + ki];
+        }
+      }
+    }
+  }
+  out_buf[i] = acc;
+}"
+
+   "adain1d_dyn"
+   "struct Params { c: u32, t: u32, eps: f32, _pad: u32 };
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+@group(0) @binding(1) var<storage, read> x_buf: array<f32>;
+@group(0) @binding(2) var<storage, read> g_buf: array<f32>;
+@group(0) @binding(3) var<storage, read> b_buf: array<f32>;
+@group(0) @binding(4) var<uniform> p: Params;
+var<workgroup> smem: array<f32, 64>;
+@compute @workgroup_size(64, 1, 1)
+fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+  let ci = wid.x;
+  if (ci >= p.c) { return; }
+  let base = ci * p.t;
+  var s = 0.0f;
+  var idx = lid.x;
+  loop {
+    if (idx >= p.t) { break; }
+    s = s + x_buf[base + idx];
+    idx = idx + 64u;
+  }
+  smem[lid.x] = s;
+  workgroupBarrier();
+  var stride = 32u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lid.x < stride) { smem[lid.x] = smem[lid.x] + smem[lid.x + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  let mean = smem[0] / f32(p.t);
+  workgroupBarrier();
+  var vs = 0.0f;
+  idx = lid.x;
+  loop {
+    if (idx >= p.t) { break; }
+    let d = x_buf[base + idx] - mean;
+    vs = vs + d * d;
+    idx = idx + 64u;
+  }
+  smem[lid.x] = vs;
+  workgroupBarrier();
+  stride = 32u;
+  loop {
+    if (stride == 0u) { break; }
+    if (lid.x < stride) { smem[lid.x] = smem[lid.x] + smem[lid.x + stride]; }
+    workgroupBarrier();
+    stride = stride >> 1u;
+  }
+  let inv_std = inverseSqrt(smem[0] / f32(p.t) + p.eps);
+  let scale = 1.0f + g_buf[ci];
+  let bias = b_buf[ci];
+  idx = lid.x;
+  loop {
+    if (idx >= p.t) { break; }
+    out_buf[base + idx] = scale * ((x_buf[base + idx] - mean) * inv_std) + bias;
+    idx = idx + 64u;
+  }
+}"})
+
+(defn compile-kokoro-dynamic-webgpu-bundle
+  "Compiles a single, compact, shape-independent Kokoro-82M `:uop-webgpu-dynamic`
+   WGSL bundle (4 uniform-parameterized dynamic shaders + UOp-compiled `lstm_cell_256`).
+   Enables 100% serverless browser WebGPU TTS for arbitrary utterance lengths."
+  []
+  (let [shaders-atom (atom (sorted-map))
+        lstm-kernel (compile-uop-template->wgsl
+                     shaders-atom
+                     "lstm_cell_256"
+                     [[:Pre_t [:tensor [1024] :f32]]
+                      [:H_prev [:tensor [256] :f32]]
+                      [:C_prev [:tensor [256] :f32]]
+                      [:W_hh [:tensor [1024 256] :f32]]]
+                     (lstm-cell-step-ast 256)
+                     [:H_new :C_new])]
+    {:engine "clj-einsum:uop-webgpu-dynamic"
+     :model "Kokoro-82M"
+     :n-fft 20
+     :hop-length 5
+     :sample-rate 24000
+     :dynamic-shaders (into (sorted-map) kokoro-dynamic-wgsl-shaders)
+     :shaders @shaders-atom
+     :kernels {"lstm_cell_256" lstm-kernel}}))
+
+(defn export-kokoro-dynamic-webgpu-bundle!
+  "Exports the single static uniform-parameterized Kokoro-82M WGSL bundle JSON to `out-path`."
+  [out-path]
+  (let [bundle (compile-kokoro-dynamic-webgpu-bundle)
+        json-str (json/write-str bundle)
+        bs (.getBytes json-str "UTF-8")
+        f (io/file out-path)]
+    (when-let [parent (.getParentFile f)]
+      (.mkdirs parent))
+    (spit f json-str)
+    {:path (.getAbsolutePath f)
+     :bytes (alength bs)
+     :dynamic-shader-count (count (:dynamic-shaders bundle))
+     :uop-shader-count (count (:shaders bundle))}))
