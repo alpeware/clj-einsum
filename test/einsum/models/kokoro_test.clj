@@ -519,3 +519,20 @@
             (is (pos? (:shader-count res)))
             (finally
               (.delete (io/file tmp-path)))))))))
+
+(deftest test-m5c-dynamic-uniform-webgpu-bundle
+  (testing "Option B: compile-kokoro-dynamic-webgpu-bundle produces a single shape-independent uniform-parameterized WGSL bundle (< 32 KB) with zero subgroup ops"
+    (let [b1 (kokoro/compile-kokoro-dynamic-webgpu-bundle)
+          b2 (kokoro/compile-kokoro-dynamic-webgpu-bundle)
+          dyn-shaders (:dynamic-shaders b1)]
+      (is (= "clj-einsum:uop-webgpu-dynamic" (:engine b1)))
+      (is (= "Kokoro-82M" (:model b1)))
+      (is (= b1 b2) "Dynamic WGSL bundle compilation must be 100% deterministic")
+      (is (= #{"linear_dyn" "conv1d_dyn" "convt1d_dyn" "adain1d_dyn"}
+             (set (keys dyn-shaders))))
+      (doseq [[k src] dyn-shaders]
+        (is (str/includes? src "var<uniform>") (str k " must use WebGPU uniform buffer for dynamic dims"))
+        (is (not (str/includes? src "subgroup")) (str k " must remain subgroup-free")))
+      (is (contains? (:kernels b1) "lstm_cell_256"))
+      (is (pos? (count (:shaders b1))))
+      (is (< (count (pr-str b1)) 32768) "Single static dynamic bundle must be compact (< 32 KB)"))))
